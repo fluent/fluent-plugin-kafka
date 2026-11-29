@@ -258,12 +258,15 @@ DESC
           log.info "Recovered from BufferOverflow successfully`"
           begin
             producer.produce(record_buf, topic: topic, key: message_key, partition: partition, partition_key: partition_key)
+            # Send it now, so that the next record starts a new batch as before.
+            producer.deliver_messages
           rescue Kafka::BufferOverflow => e
             log.warn "record does not fit in the empty producer buffer. Skip event:", :time => time, :record_size => record_buf_bytes, :error => e
             log.debug "Skipped event:", :record => record
-          else
-            # Send it now, so that the next record starts a new batch as before.
-            producer.deliver_messages
+          rescue Kafka::MessageSizeTooLarge => e
+            producer.clear_buffer
+            log.warn "the broker rejected the record as too large. Skip event:", :time => time, :record_size => record_buf_bytes, :error => e
+            log.debug "Skipped event:", :record => record
           end
         end
       end
