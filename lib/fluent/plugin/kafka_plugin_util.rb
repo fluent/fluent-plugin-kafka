@@ -162,17 +162,16 @@ module Fluent
       # format that ruby-kafka splits correctly. OpenSSL skips anything else in
       # the file, such as blank lines or a private key. The chain is handled as
       # bytes, because text that is invalid in Encoding.default_external would
-      # make the match below raise.
+      # make the substitution below raise.
       def ruby_kafka_ssl_client_cert_chain
         chain = read_ssl_file(@ssl_client_cert_chain)&.b
         # An empty file adds no certificate, as before
         return chain if chain.nil? || chain.empty?
 
-        # OpenSSL skips a certificate with this label in a chain, so it would be
-        # dropped without an error.
-        if chain.match?(/^-----BEGIN TRUSTED CERTIFICATE-----/)
-          raise Fluent::ConfigError, "ssl_client_cert_chain has a certificate with the TRUSTED CERTIFICATE label, which is not sent. Please convert it to the CERTIFICATE label, for example with 'openssl x509'."
-        end
+        # OpenSSL skips a certificate with the TRUSTED CERTIFICATE label in a
+        # chain. With the CERTIFICATE label, it reads the certificate and ignores
+        # the trust settings after it.
+        chain = chain.gsub(/^(\xEF\xBB\xBF)?-----(BEGIN|END) TRUSTED CERTIFICATE-----/n, '\1-----\2 CERTIFICATE-----')
 
         OpenSSL::X509::Certificate.load(chain).map(&:to_pem).join
       end

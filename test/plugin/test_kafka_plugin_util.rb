@@ -110,22 +110,31 @@ class KafkaPluginUtilTest < Test::Unit::TestCase
       end
     end
 
-    data("first certificate" => [0],
-         "last certificate" => [1],
-         "all certificates" => [0, 1])
-    def test_ruby_kafka_ssl_params_rejects_trusted_certificate_in_chain(trusted)
+    data("first certificate" => [%w[trusted plain], "\n"],
+         "last certificate" => [%w[plain trusted], "\n"],
+         "all certificates" => [%w[trusted trusted], "\n"],
+         "CRLF line endings" => [%w[trusted plain], "\r\n"],
+         "UTF-8 BOM, CRLF line endings" => [%w[bom-trusted plain], "\r\n"],
+         "UTF-8 BOM after a TRUSTED certificate" => [%w[plain trusted bom-plain], "\n"])
+    def test_ruby_kafka_ssl_params_with_trusted_certificate_in_chain(data)
+      forms, newline = data
       key = OpenSSL::PKey::EC.generate('prime256v1')
-      chain = [create_certificate('intermediate1', key), create_certificate('intermediate2', key)]
-      chain_pem = chain.each_with_index.map { |cert, i|
-        pem = cert.to_pem
-        trusted.include?(i) ? pem.gsub("CERTIFICATE", "TRUSTED CERTIFICATE") : pem
-      }.join
+      chain = forms.each_index.map { |i| create_certificate("intermediate#{i + 1}", key) }
+      # A TRUSTED CERTIFICATE can have trust settings after the certificate
+      trust = OpenSSL::ASN1::Sequence([OpenSSL::ASN1::Sequence([OpenSSL::ASN1::ObjectId('clientAuth')])]).to_der
+      chain_pem = chain.zip(forms).map { |cert, form|
+        pem = if form.end_with?('trusted')
+                "-----BEGIN TRUSTED CERTIFICATE-----\n#{[cert.to_der + trust].pack('m')}-----END TRUSTED CERTIFICATE-----\n"
+              else
+                cert.to_pem
+              end
+        form.start_with?('bom') ? "\xEF\xBB\xBF".b + pem : pem
+      }.join.gsub("\n", newline)
 
       Dir.mktmpdir do |dir|
-        error = assert_raise(Fluent::ConfigError) do
-          build_ruby_kafka_ssl_context(dir, key, chain_pem)
-        end
-        assert_match(/TRUSTED CERTIFICATE label/, error.message)
+        ssl_context = build_ruby_kafka_ssl_context(dir, key, chain_pem)
+
+        assert_equal(chain.map(&:to_der), ssl_context.extra_chain_cert.map(&:to_der))
       end
     end
 
