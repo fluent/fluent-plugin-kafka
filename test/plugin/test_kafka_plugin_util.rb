@@ -118,6 +118,8 @@ class KafkaPluginUtilTest < Test::Unit::TestCase
          "UTF-8 BOM after a TRUSTED certificate" => [%w[plain trusted bom-plain], "\n"])
     def test_ruby_kafka_ssl_params_with_trusted_certificate_in_chain(data)
       forms, newline = data
+      omit_if(forms.any? { |form| form.start_with?('bom') } && OpenSSL::OPENSSL_VERSION_NUMBER < 0x30000000,
+              'OpenSSL before 3.0 does not read a BEGIN line after a UTF-8 BOM')
       key = OpenSSL::PKey::EC.generate('prime256v1')
       chain = forms.each_index.map { |i| create_certificate("intermediate#{i + 1}", key) }
       # A TRUSTED CERTIFICATE can have trust settings after the certificate
