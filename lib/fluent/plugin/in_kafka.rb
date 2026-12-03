@@ -186,11 +186,9 @@ class Fluent::KafkaInput < Fluent::Input
     else
       @custom_parser = Fluent::Plugin.new_parser(conf['format'])
       @custom_parser.configure(conf)
-      Proc.new { |msg, te, &time_callback|
-        @custom_parser.parse(as_utf8(msg.value)) {|time, record|
-          time_callback.call(time) if time_callback
-          record
-        }
+      Proc.new { |msg, te, &block|
+        @custom_parser.parse(as_utf8(msg.value), &block)
+        nil
       }
     end
   end
@@ -318,10 +316,8 @@ class Fluent::KafkaInput < Fluent::Input
       topic_tag = @add_prefix + "." + topic_tag if @add_prefix
       topic_tag = topic_tag + "." + @add_suffix if @add_suffix
 
-      messages.each { |msg|
+      each_event(messages) { |msg, parsed_time, record|
         begin
-          parsed_time = nil
-          record = @parser.call(msg, @topic_entry) { |time| parsed_time = time }
           if @tag_source == :record
             tag = record[@record_tag_key]
             unless tag.is_a?(String) && !tag.empty?
@@ -386,6 +382,32 @@ class Fluent::KafkaInput < Fluent::Input
         @offset_manager.save_offset(offset)
       end
       @next_offset = offset
+    end
+
+    private
+
+    # Yields each event of the messages. The custom parser yields its events, and
+    # it can yield more than one for a message, or a nil record for text that does
+    # not match. The other formats return the record.
+    def each_event(messages)
+      messages.each { |msg|
+        events = []
+        begin
+          returned_record = @parser.call(msg, @topic_entry) { |time, record| events << [time, record] }
+          events << [nil, returned_record] if events.empty?
+        rescue => e
+          $log.warn "parser error in #{@topic_entry.topic}/#{@topic_entry.partition}", :error => e.to_s, :value => msg.value, :offset => msg.offset
+          $log.debug_backtrace
+        end
+
+        events.each { |time, record|
+          if record.nil?
+            $log.warn "skipped data that was not parsed into a record in #{@topic_entry.topic}/#{@topic_entry.partition}", :value => msg.value, :offset => msg.offset
+            next
+          end
+          yield msg, time, record
+        }
+      }
     end
   end
 

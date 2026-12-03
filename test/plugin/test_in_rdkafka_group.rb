@@ -476,6 +476,35 @@ class RdkafkaGroupInputTest < Test::Unit::TestCase
       assert_true @driver.logs.any? { |log| log.include?("parser error") && log.include?("bad") }
     end
 
+    data("regexp" => [%[
+           @type regexp
+           expression /^(?<message>foo.*)$/
+         ], ['foo1', 'bar', 'foo2'], ['foo1', 'foo2'], [1]],
+         "multiline" => [%[
+           @type multiline
+           format_firstline /^foo/
+           format1 /^(?<message>foo.*)$/
+         ], ['foo1', 'bar', 'foo2'], ['foo1', 'foo2'], [1]],
+         "multiline with several events in a message" => [%[
+           @type multiline
+           format1 /^(?<message>foo\\d)$/
+         ], ["foo1\nfoo2", "foo3\nbar"], ['foo1', 'foo2', 'foo3'], [1]],
+         "json null" => ["@type json", ['{"message":"foo1"}', 'null'], ['foo1'], [1]])
+    def test_emits_only_parsed_records(data)
+      parser_conf, payloads, expected, skipped_offsets = data
+      emitted = consume(%[
+        topics #{TOPIC_NAME}
+        kafka_configs {"bootstrap.servers": "localhost:9092", "group.id": "test_group"}
+        <parse>
+          #{parser_conf}
+        </parse>
+      ], payloads)
+
+      assert_equal(expected.map { |m| [TOPIC_NAME, {'message' => m}] }, emitted.map { |tag, _, r| [tag, r] })
+      warnings = @driver.logs.select { |log| log.include?("skipped data that was not parsed into a record in #{TOPIC_NAME}/0") }
+      assert_equal(skipped_offsets.map { |o| "offset=#{o}" }, warnings.map { |log| log[/offset=\d+/] })
+    end
+
     def test_missing_time_key_uses_current_time
       conf = %[
         topics #{TOPIC_NAME}

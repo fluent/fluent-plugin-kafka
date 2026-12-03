@@ -187,11 +187,9 @@ class Fluent::KafkaGroupInput < Fluent::Input
     else
       @custom_parser = Fluent::Plugin.new_parser(conf['format'])
       @custom_parser.configure(conf)
-      Proc.new { |msg, &time_callback|
-        @custom_parser.parse(as_utf8(msg.value)) {|time, record|
-          time_callback.call(time) if time_callback
-          record
-        }
+      Proc.new { |msg, &block|
+        @custom_parser.parse(as_utf8(msg.value), &block)
+        nil
       }
     end
   end
@@ -271,12 +269,34 @@ class Fluent::KafkaGroupInput < Fluent::Input
     end
   end
 
+  # Yields each event of the messages. The custom parser yields its events, and
+  # it can yield more than one for a message, or a nil record for text that does
+  # not match. The other formats return the record.
+  def each_event(batch)
+    batch.messages.each { |msg|
+      events = []
+      begin
+        returned_record = @parser_proc.call(msg) { |time, record| events << [time, record] }
+        events << [nil, returned_record] if events.empty?
+      rescue => e
+        log.warn "parser error in #{batch.topic}/#{batch.partition}", :error => e.to_s, :value => msg.value, :offset => msg.offset
+        log.debug_backtrace
+      end
+
+      events.each { |time, record|
+        if record.nil?
+          log.warn "skipped data that was not parsed into a record in #{batch.topic}/#{batch.partition}", :value => msg.value, :offset => msg.offset
+          next
+        end
+        yield msg, time, record
+      }
+    }
+  end
+
   def process_batch_with_record_tag(batch)
     es = {}
-    batch.messages.each { |msg|
+    each_event(batch) { |msg, parsed_time, record|
       begin
-        parsed_time = nil
-        record = @parser_proc.call(msg) { |time| parsed_time = time }
         tag = record[@record_tag_key]
         unless tag.nil? || (tag.is_a?(String) && tag.valid_encoding?)
           log.warn "skipped record with invalid tag in #{batch.topic}/#{batch.partition}", :key => @record_tag_key, :value => tag, :offset => msg.offset
@@ -334,10 +354,8 @@ class Fluent::KafkaGroupInput < Fluent::Input
     tag = @add_prefix + "." + tag if @add_prefix
     tag = tag + "." + @add_suffix if @add_suffix
 
-    batch.messages.each { |msg|
+    each_event(batch) { |msg, parsed_time, record|
       begin
-        parsed_time = nil
-        record = @parser_proc.call(msg) { |time| parsed_time = time }
         case @time_source
         when :kafka
           record_time = Fluent::EventTime.from_time(msg.create_time)

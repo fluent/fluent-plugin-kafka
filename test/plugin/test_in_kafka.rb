@@ -501,6 +501,41 @@ class KafkaInputTest < Test::Unit::TestCase
                    router.emitted_times)
     end
 
+    data("regexp" => [%[
+           format regexp
+           expression /^(?<message>foo.*)$/
+         ], ['foo1', 'bar', 'foo2'], ['foo1', 'foo2'], [1]],
+         "multiline" => [%[
+           format multiline
+           format_firstline /^foo/
+           format1 /^(?<message>foo.*)$/
+         ], ['foo1', 'bar', 'foo2'], ['foo1', 'foo2'], [1]],
+         "multiline with several events in a message" => [%[
+           format multiline
+           format1 /^(?<message>foo\\d)$/
+         ], ["foo1\nfoo2", "foo3\nbar"], ['foo1', 'foo2', 'foo3'], [1]],
+         "json null" => ["format json", ['{"message":"foo1"}', 'null'], ['foo1'], [1]])
+    def test_consume_emits_only_parsed_records(data)
+      parser_conf, values, expected, skipped_offsets = data
+      input = create_driver(%[
+        @type kafka
+        brokers localhost:9092
+        #{parser_conf}
+        topics #{TOPIC_NAME}
+      ]).instance
+      messages = values.each_with_index.map { |v, i| FakeMessage.new(v, nil, i, Time.now) }
+      router = FakeRouter.new
+      warnings = []
+      stub($log).warn { |message, options| warnings << [message, options[:offset]] }
+      watcher = create_topic_watcher(messages, router, tag_source: :topic,
+                                     parser: input.instance_variable_get(:@parser_proc))
+      watcher.consume
+
+      assert_equal([[TOPIC_NAME, expected.map { |m| {'message' => m} }]], router.emitted)
+      assert_equal(skipped_offsets.map { |o| ["skipped data that was not parsed into a record in #{TOPIC_NAME}/0", o] }, warnings)
+      assert_equal(values.size, watcher.instance_variable_get(:@next_offset))
+    end
+
     data("text" => ["text", "あ", "\xFF"],
          "ltsv" => ["ltsv", "message:あ", "message:\xFF"],
          "custom parser" => ["none", "あ", "\xFF"])

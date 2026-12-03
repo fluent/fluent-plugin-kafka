@@ -166,11 +166,9 @@ class Fluent::Plugin::RdKafkaGroupInput < Fluent::Plugin::Input
       Proc.new { |msg| {@message_key => as_utf8(msg.payload)} }
     else
       @custom_parser = parser_create(usage: 'in-rdkafka-plugin', conf: parser_conf)
-      Proc.new { |msg, &time_callback|
-        @custom_parser.parse(as_utf8(msg.payload)) {|time, record|
-          time_callback.call(time) if time_callback
-          record
-        }
+      Proc.new { |msg, &block|
+        @custom_parser.parse(as_utf8(msg.payload), &block)
+        nil
       }
     end
   end
@@ -266,6 +264,30 @@ class Fluent::Plugin::RdKafkaGroupInput < Fluent::Plugin::Input
     yield batch if batch
   end
 
+  # Yields each event of the messages. The custom parser yields its events, and
+  # it can yield more than one for a message, or a nil record for text that does
+  # not match. The other formats return the record.
+  def each_event(batch)
+    batch.messages.each { |msg|
+      events = []
+      begin
+        returned_record = @parser_proc.call(msg) { |time, record| events << [time, record] }
+        events << [nil, returned_record] if events.empty?
+      rescue => e
+        log.warn "parser error in #{msg.topic}/#{msg.partition}", :error => e.to_s, :value => msg.payload, :offset => msg.offset
+        log.debug_backtrace
+      end
+
+      events.each { |time, record|
+        if record.nil?
+          log.warn "skipped data that was not parsed into a record in #{msg.topic}/#{msg.partition}", :value => msg.payload, :offset => msg.offset
+          next
+        end
+        yield msg, time, record
+      }
+    }
+  end
+
   def run
     while @consumer
       begin
@@ -276,10 +298,8 @@ class Fluent::Plugin::RdKafkaGroupInput < Fluent::Plugin::Input
           topic_tag = @add_prefix + "." + topic_tag if @add_prefix
           topic_tag = topic_tag + "." + @add_suffix if @add_suffix
 
-          batch.messages.each { |msg|
+          each_event(batch) { |msg, parsed_time, record|
             begin
-              parsed_time = nil
-              record = @parser_proc.call(msg) { |time| parsed_time = time }
               if @tag_source == :record
                 tag = record.is_a?(Hash) ? record[@record_tag_key] : nil
                 # Anyone who can write to the topic chooses this tag, and it may be used in a path
