@@ -49,11 +49,12 @@ class KafkaOutputTest < Test::Unit::TestCase
   class BufferOverflowProducer
     attr_reader :delivered
 
-    def initialize(max_bytesize: nil, broker_max_bytesize: nil)
+    def initialize(max_bytesize: nil, broker_max_bytesize: nil, broker_error: Kafka::MessageSizeTooLarge)
       @buffer = []
       @delivered = []
       @max_bytesize = max_bytesize
       @broker_max_bytesize = broker_max_bytesize
+      @broker_error = broker_error
     end
 
     def produce(value, **opts)
@@ -64,7 +65,7 @@ class KafkaOutputTest < Test::Unit::TestCase
 
     def deliver_messages
       if @broker_max_bytesize && @buffer.any? { |value| value.bytesize > @broker_max_bytesize }
-        raise Kafka::MessageSizeTooLarge, "Message too large for the broker"
+        raise @broker_error, "Message too large for the broker"
       end
       @delivered.concat(@buffer)
       @buffer.clear
@@ -111,9 +112,11 @@ class KafkaOutputTest < Test::Unit::TestCase
     assert_equal ['{"m":"a"}', '{"m":"c"}'], producer.delivered
   end
 
-  def test_emit_skips_the_record_that_the_broker_rejects_as_too_large
+  data("MessageSizeTooLarge" => Kafka::MessageSizeTooLarge,
+       "RecordListTooLarge" => Kafka::RecordListTooLarge)
+  def test_emit_skips_the_record_that_the_broker_rejects_as_too_large(broker_error)
     d = create_driver
-    producer = BufferOverflowProducer.new(broker_max_bytesize: 100)
+    producer = BufferOverflowProducer.new(broker_max_bytesize: 100, broker_error: broker_error)
     kafka = Object.new
     kafka.define_singleton_method(:producer) { |**opts| producer }
     d.instance.instance_variable_set(:@kafka, kafka)

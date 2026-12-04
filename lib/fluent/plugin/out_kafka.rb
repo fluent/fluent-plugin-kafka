@@ -263,10 +263,10 @@ DESC
           rescue Kafka::BufferOverflow => e
             log.warn "record does not fit in the empty producer buffer. Skip event:", :time => time, :record_size => record_buf_bytes, :error => e
             log.debug "Skipped event:", :record => record
-          rescue Kafka::MessageSizeTooLarge => e
+          rescue => e
             producer.clear_buffer
-            log.warn "the broker rejected the record as too large. Skip event:", :time => time, :record_size => record_buf_bytes, :error => e
-            log.debug "Skipped event:", :record => record
+            log.warn "an error occurred while retrying the record after BufferOverflow. Continue with the next event:", :time => time, :record_size => record_buf_bytes, :error => e
+            log.debug "Retried event:", :record => record
           end
         end
       end
