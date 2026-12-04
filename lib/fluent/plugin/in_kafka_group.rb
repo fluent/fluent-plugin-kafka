@@ -273,6 +273,7 @@ class Fluent::KafkaGroupInput < Fluent::Input
 
   def process_batch_with_record_tag(batch)
     es = {}
+    offsets = {}
     batch.messages.each { |msg|
       begin
         parsed_time = nil
@@ -284,7 +285,6 @@ class Fluent::KafkaGroupInput < Fluent::Input
         end
         tag = @add_prefix + "." + tag if @add_prefix
         tag = tag + "." + @add_suffix if @add_suffix
-        es[tag] ||= Fluent::MultiEventStream.new
         case @time_source
         when :kafka
           record_time = Fluent::EventTime.from_time(msg.create_time)
@@ -314,7 +314,9 @@ class Fluent::KafkaGroupInput < Fluent::Input
             record[as_utf8(k)] = as_utf8(v)
           }
         end
+        es[tag] ||= Fluent::MultiEventStream.new
         es[tag].add(record_time, record)
+        (offsets[tag] ||= []) << msg.offset
       rescue => e
         log.warn "parser error in #{batch.topic}/#{batch.partition}", :error => e.to_s, :value => msg.value, :offset => msg.offset
         log.debug_backtrace
@@ -323,13 +325,14 @@ class Fluent::KafkaGroupInput < Fluent::Input
 
     unless es.empty?
       es.each { |tag,es|
-        emit_events(tag, es, "#{batch.topic}/#{batch.partition}")
+        emit_events(tag, es, "#{batch.topic}/#{batch.partition}", offsets[tag])
       }
     end
   end
 
   def process_batch(batch)
     es = Fluent::MultiEventStream.new
+    offsets = []
     tag = batch.topic
     tag = @add_prefix + "." + tag if @add_prefix
     tag = tag + "." + @add_suffix if @add_suffix
@@ -370,6 +373,7 @@ class Fluent::KafkaGroupInput < Fluent::Input
           }
         end
         es.add(record_time, record)
+        offsets << msg.offset
       rescue => e
         log.warn "parser error in #{batch.topic}/#{batch.partition}", :error => e.to_s, :value => msg.value, :offset => msg.offset
         log.debug_backtrace
@@ -377,7 +381,7 @@ class Fluent::KafkaGroupInput < Fluent::Input
     }
 
     unless es.empty?
-      emit_events(tag, es, "#{batch.topic}/#{batch.partition}")
+      emit_events(tag, es, "#{batch.topic}/#{batch.partition}", offsets)
     end
   end
 
@@ -403,7 +407,8 @@ class Fluent::KafkaGroupInput < Fluent::Input
     log.error_backtrace
   end
 
-  def emit_events(tag, es, source)
+  # offsets has the Kafka offset of each event in es, in the same order.
+  def emit_events(tag, es, source, offsets)
     retries = 0
     begin
       # Hash keys are frozen copies, and an output may change the tag in place.
@@ -430,7 +435,15 @@ class Fluent::KafkaGroupInput < Fluent::Input
       # Fetching these records again would fail in the same way and block the partition,
       # for example when the output cannot format a record.
       # Other errors, such as an output that is down, may go away. Keep the offset for them.
-      log.warn "Skipped records that could not be emitted from #{source}", :tag => tag, :error => e
+      if offsets.size > 1
+        # One record is enough to fail the whole stream. Emit the records one by one to skip only the ones that fail.
+        # A non-buffered output that wrote some of the records before it failed writes them again.
+        es.each_with_index { |(time, record), i|
+          emit_events(tag, Fluent::OneEventStream.new(time, record), source, [offsets[i]])
+        }
+      else
+        log.warn "Skipped a record that could not be emitted from #{source}", :tag => tag, :offset => offsets.first, :error => e
+      end
     end
   end
 end

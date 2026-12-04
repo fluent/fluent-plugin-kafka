@@ -285,6 +285,10 @@ class RdkafkaGroupInputTest < Test::Unit::TestCase
     assert_equal 'SSL', passed[:"security.protocol"]
   end
 
+  def fake_message(partition, offset)
+    RecordTimeTest::FakeMessage.new("topic", partition, "payload", nil, offset, Time.now, {})
+  end
+
   def test_emit_events_with_buffer_chunk_overflow
     d = create_driver
     es = Fluent::MultiEventStream.new
@@ -293,7 +297,7 @@ class RdkafkaGroupInputTest < Test::Unit::TestCase
     stub(d.instance).router { router }
 
     assert_nothing_raised do
-      d.instance.emit_events("test", es, "topic/0")
+      d.instance.emit_events("test", es, [fake_message(0, 0)])
     end
     assert_true d.logs.any? { |log| log.include?("Skipped records larger than the buffer chunk limit size") && log.include?("too large") }
   end
@@ -305,14 +309,15 @@ class RdkafkaGroupInputTest < Test::Unit::TestCase
   def test_emit_events_skips_records_that_fail_to_emit(error)
     d = create_driver
     es = Fluent::MultiEventStream.new
+    es.add(event_time, {'message' => 'bad'})
     router = Object.new
     mock(router).emit_stream("test", es).once { raise error, "cannot format" }
     stub(d.instance).router { router }
 
     assert_nothing_raised do
-      d.instance.emit_events("test", es, "topic/0")
+      d.instance.emit_events("test", es, [fake_message(3, 5)])
     end
-    assert_true d.logs.any? { |log| log.include?("Skipped records that could not be emitted from topic/0") && log.include?("cannot format") }
+    assert_true d.logs.any? { |log| log.include?("Skipped a record that could not be emitted from topic/3") && log.include?("offset=5") && log.include?("cannot format") }
   end
 
   data("Errno::ENOSPC" => Errno::ENOSPC,
@@ -325,7 +330,7 @@ class RdkafkaGroupInputTest < Test::Unit::TestCase
     stub(d.instance).router { router }
 
     assert_raise(error) do
-      d.instance.emit_events("test", es, "topic/0")
+      d.instance.emit_events("test", es, [fake_message(0, 0)])
     end
   end
 
@@ -339,9 +344,9 @@ class RdkafkaGroupInputTest < Test::Unit::TestCase
     stub(d.instance).sleep
 
     assert_raise_message("Exceeds retry_emit_limit") do
-      d.instance.emit_events("test", es, "topic/0")
+      d.instance.emit_events("test", es, [fake_message(0, 0)])
     end
-    assert_false d.logs.any? { |log| log.include?("Skipped records that could not be emitted") }
+    assert_false d.logs.any? { |log| log.include?("Skipped a record that could not be emitted") }
   end
 
   def test_emit_events_stops_retrying_on_shutdown
@@ -352,8 +357,96 @@ class RdkafkaGroupInputTest < Test::Unit::TestCase
     stub(d.instance).router { router }
 
     assert_raise(Fluent::Plugin::RdKafkaGroupInput::ForShutdown) do
-      d.instance.emit_events("test", es, "topic/0")
+      d.instance.emit_events("test", es, [fake_message(0, 0)])
     end
+  end
+
+  # Like a buffered output that cannot format a record, writes nothing from a stream with the record "bad"
+  class BadRecordRouter
+    attr_reader :emitted, :tags
+
+    def initialize(&on_emit)
+      @emitted = []
+      @tags = []
+      @on_emit = on_emit
+    end
+
+    def emit_stream(tag, es)
+      @tags << tag.dup
+      records = []
+      es.each { |_time, record| records << record['message'] }
+      raise JSON::GeneratorError, "cannot format" if records.include?('bad')
+      @on_emit.call(records) if @on_emit
+      @emitted << [tag, records]
+    end
+  end
+
+  def bad_record_stream(messages)
+    es = Fluent::MultiEventStream.new
+    messages.each { |message| es.add(event_time, {'message' => message}) }
+    es
+  end
+
+  def test_emit_events_skips_only_records_that_fail_to_emit
+    d = create_driver
+    router = BadRecordRouter.new
+    stub(d.instance).router { router }
+
+    assert_nothing_raised do
+      d.instance.emit_events("test", bad_record_stream(['record 1', 'bad', 'record 3', 'bad']),
+                             [fake_message(0, 10), fake_message(1, 20), fake_message(0, 11), fake_message(1, 21)])
+    end
+    assert_equal([['test', ['record 1']], ['test', ['record 3']]], router.emitted)
+    warnings = d.logs.select { |log| log.include?("Skipped a record that could not be emitted from topic/1") }
+    assert_equal(['offset=20', 'offset=21'], warnings.map { |log| log[/offset=\d+/] })
+  end
+
+  def test_emit_events_retries_full_buffer_while_emitting_records_one_by_one
+    d = create_driver
+    d.instance.instance_variable_set(:@consumer, Object.new)
+    full = true
+    router = BadRecordRouter.new { |records|
+      if records == ['record 3'] && full
+        full = false
+        raise Fluent::Plugin::RdKafkaGroupInput::BufferError, "buffer space has too many data"
+      end
+    }
+    stub(d.instance).router { router }
+    mock(d.instance).sleep(1).once
+
+    d.instance.emit_events("test", bad_record_stream(['record 1', 'bad', 'record 3']),
+                           [fake_message(0, 10), fake_message(0, 11), fake_message(0, 12)])
+    assert_equal([['test', ['record 1']], ['test', ['record 3']]], router.emitted)
+  end
+
+  def test_emit_events_raises_errors_that_may_go_away_while_emitting_records_one_by_one
+    d = create_driver
+    router = BadRecordRouter.new { |records| raise Errno::ENOSPC, "disk is full" if records == ['record 3'] }
+    stub(d.instance).router { router }
+
+    assert_raise(Errno::ENOSPC) do
+      d.instance.emit_events("test", bad_record_stream(['record 1', 'bad', 'record 3']),
+                             [fake_message(0, 10), fake_message(0, 11), fake_message(0, 12)])
+    end
+  end
+
+  # Some v0.12 style outputs change the tag in place, even when they fail
+  class InPlaceTagBadRecordRouter < BadRecordRouter
+    def emit_stream(tag, es)
+      super
+    ensure
+      tag.sub!(/\Akafka\./, '')
+    end
+  end
+
+  def test_emit_events_emits_records_one_by_one_with_tag_from_before_the_change
+    d = create_driver
+    router = InPlaceTagBadRecordRouter.new
+    stub(d.instance).router { router }
+
+    d.instance.emit_events('kafka.test'.freeze, bad_record_stream(['record 1', 'bad']), [fake_message(0, 10), fake_message(0, 11)])
+    assert_equal(['kafka.test'] * 3, router.tags)
+    assert_equal([['record 1']], router.emitted.map { |_tag, records| records })
   end
 
   class RecordTimeTest < self
@@ -758,8 +851,8 @@ class RdkafkaGroupInputTest < Test::Unit::TestCase
       d.instance.run
 
       assert_false reconnected
-      assert_equal(%w[b c], router.emitted.map { |_, _, record| record['message'] })
-      assert_true d.logs.any? { |log| log.include?("Skipped records that could not be emitted from #{TOPIC_NAME}") && log.include?("cannot format") }
+      assert_equal(%w[a b c], router.emitted.map { |_, _, record| record['message'] })
+      assert_true d.logs.any? { |log| log.include?("Skipped a record that could not be emitted from #{TOPIC_NAME}/0") && log.include?("offset=1") && log.include?("cannot format") }
     end
   end
 

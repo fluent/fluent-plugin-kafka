@@ -131,16 +131,21 @@ class KafkaInputTest < Test::Unit::TestCase
     class FakeOutput
       attr_reader :emitted
 
-      def initialize(fail_tag: nil, error: ArgumentError)
+      def initialize(fail_tag: nil, fail_message: nil, error: ArgumentError, &on_emit)
         @emitted = []
         @fail_tag = fail_tag
+        @fail_message = fail_message
         @error = error
+        @on_emit = on_emit
       end
 
+      # Like a buffered output, writes nothing from a stream that fails
       def emit_events(tag, es)
         raise @error, "output failed" if tag == @fail_tag
         records = []
         es.each { |_time, record| records << record['message'] }
+        raise @error, "output failed" if @fail_message && records.include?(@fail_message)
+        @on_emit.call(records) if @on_emit
         @emitted << [tag, records]
       end
     end
@@ -339,6 +344,34 @@ class KafkaInputTest < Test::Unit::TestCase
 
       assert_equal([['app.a', ['record 1']], ['app.b', ['record 3']]], output.emitted)
       assert_equal(3, watcher.instance_variable_get(:@next_offset))
+    end
+
+    data("tag_source topic" => [:topic, TOPIC_NAME],
+         "tag_source record" => [:record, 'app'])
+    def test_consume_skips_only_records_that_fail_to_emit(data)
+      tag_source, tag = data
+      output = FakeOutput.new(fail_message: 'bad', error: TypeError)
+      router = create_event_router('**', output)
+      messages = ['record 1', 'bad', 'record 3', 'bad', 'record 5'].each_with_index.map { |message, i| tagged_message('app', message, i) }
+      watcher = create_topic_watcher(messages, router, tag_source: tag_source)
+      watcher.consume
+
+      assert_equal([[tag, ['record 1']], [tag, ['record 3']], [tag, ['record 5']]], output.emitted)
+      warnings = $log.out.logs.select { |log| log.include?("Skipped a record that could not be emitted in #{TOPIC_NAME}/0") }
+      assert_equal(['offset=1', 'offset=3'], warnings.map { |log| log[/offset=\d+/] })
+      assert_equal(5, watcher.instance_variable_get(:@next_offset))
+    end
+
+    def test_consume_keeps_offset_for_errors_that_may_go_away_while_emitting_records_one_by_one
+      output = FakeOutput.new(fail_message: 'bad', error: TypeError) { |records|
+        raise Errno::ENOSPC, "disk is full" if records == ['record 3']
+      }
+      router = create_event_router('**', output)
+      messages = ['record 1', 'bad', 'record 3'].each_with_index.map { |message, i| tagged_message('app', message, i) }
+      watcher = create_topic_watcher(messages, router, tag_source: :topic)
+
+      assert_raise(Errno::ENOSPC) { watcher.consume }
+      assert_equal(0, watcher.instance_variable_get(:@next_offset))
     end
 
     data("buffer is full" => Fluent::Plugin::Buffer::BufferOverflowError,

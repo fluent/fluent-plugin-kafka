@@ -272,6 +272,7 @@ class Fluent::Plugin::RdKafkaGroupInput < Fluent::Plugin::Input
         each_batch { |batch|
           log.debug "A new batch for topic #{batch.topic} with #{batch.messages.size} messages"
           event_streams = {}
+          event_messages = {}
           topic_tag = batch.topic
           topic_tag = @add_prefix + "." + topic_tag if @add_prefix
           topic_tag = topic_tag + "." + @add_suffix if @add_suffix
@@ -325,6 +326,7 @@ class Fluent::Plugin::RdKafkaGroupInput < Fluent::Plugin::Input
               end
               event_streams[tag] ||= Fluent::MultiEventStream.new
               event_streams[tag].add(record_time, record)
+              (event_messages[tag] ||= []) << msg
             rescue => e
               log.warn "parser error in #{msg.topic}/#{msg.partition}", :error => e.to_s, :value => msg.payload, :offset => msg.offset
               log.debug_backtrace
@@ -332,8 +334,7 @@ class Fluent::Plugin::RdKafkaGroupInput < Fluent::Plugin::Input
           }
 
           event_streams.each { |tag, es|
-            # Hash keys are frozen copies. Some v0.12 style outputs change the tag in place.
-            emit_events(+tag, es, batch.topic)
+            emit_events(tag, es, event_messages[tag])
           }
         }
       rescue ForShutdown
@@ -348,10 +349,13 @@ class Fluent::Plugin::RdKafkaGroupInput < Fluent::Plugin::Input
     log.error_backtrace
   end
 
-  def emit_events(tag, es, source)
+  # messages has the Kafka message of each event in es, in the same order.
+  def emit_events(tag, es, messages)
     retries = 0
     begin
-      router.emit_stream(tag, es)
+      # Hash keys are frozen copies. Some v0.12 style outputs change the tag in place.
+      # Copy it on every attempt, so a retry does not get the changed tag.
+      router.emit_stream(tag.dup, es)
     rescue BufferChunkOverflowError => e
       log.warn "Skipped records larger than the buffer chunk limit size", :tag => tag, :error => e.to_s
     rescue BufferError
@@ -373,7 +377,16 @@ class Fluent::Plugin::RdKafkaGroupInput < Fluent::Plugin::Input
       # The offsets are already stored and committed on close, so these records are not fetched again either.
       # Skipping saves closing the consumer and waiting retry_wait_seconds before the next poll.
       # Other errors, such as an output that is down, may go away. Let them restart the consumer for them.
-      log.warn "Skipped records that could not be emitted from #{source}", :tag => tag, :error => e
+      if messages.size > 1
+        # One record is enough to fail the whole stream. Emit the records one by one to skip only the ones that fail.
+        # A non-buffered output that wrote some of the records before it failed writes them again.
+        es.each_with_index { |(time, record), i|
+          emit_events(tag, Fluent::OneEventStream.new(time, record), [messages[i]])
+        }
+      else
+        msg = messages.first
+        log.warn "Skipped a record that could not be emitted from #{msg.topic}/#{msg.partition}", :tag => tag, :offset => msg.offset, :error => e
+      end
     end
   end
 end

@@ -314,6 +314,7 @@ class Fluent::KafkaInput < Fluent::Input
       return if messages.size.zero?
 
       event_streams = {}
+      event_offsets = {}
       topic_tag = @topic_entry.topic
       topic_tag = @add_prefix + "." + topic_tag if @add_prefix
       topic_tag = topic_tag + "." + @add_suffix if @add_suffix
@@ -361,6 +362,7 @@ class Fluent::KafkaInput < Fluent::Input
           end
           event_streams[tag] ||= Fluent::MultiEventStream.new
           event_streams[tag].add(record_time, record)
+          (event_offsets[tag] ||= []) << msg.offset
         rescue => e
           $log.warn "parser error in #{@topic_entry.topic}/#{@topic_entry.partition}", :error => e.to_s, :value => msg.value, :offset => msg.offset
           $log.debug_backtrace
@@ -369,23 +371,36 @@ class Fluent::KafkaInput < Fluent::Input
       offset = messages.last.offset + 1
 
       event_streams.each { |tag, es|
-        begin
-          # Hash keys are frozen copies, and an output may change the tag in place
-          @router.emit_stream(tag.dup, es)
-        rescue BufferChunkOverflowError => e
-          $log.warn "Skipped records larger than the buffer chunk limit size in #{@topic_entry.topic}/#{@topic_entry.partition}", :tag => tag, :error => e.to_s
-        rescue *Fluent::KafkaPluginUtil::EmitErrors::UNRECOVERABLE_ERRORS => e
-          # Fetching these records again would fail in the same way and block the partition,
-          # for example when the output cannot format a record or the tag has invalid encoding.
-          # Other errors, such as a full buffer or an output that is down, may go away. Keep the offset for them.
-          $log.warn "Skipped records that could not be emitted in #{@topic_entry.topic}/#{@topic_entry.partition}", :tag => tag, :error => e
-        end
+        emit_events(tag, es, event_offsets[tag])
       }
 
       if @offset_manager
         @offset_manager.save_offset(offset)
       end
       @next_offset = offset
+    end
+
+    private
+
+    # offsets has the Kafka offset of each event in es, in the same order.
+    def emit_events(tag, es, offsets)
+      # Hash keys are frozen copies, and an output may change the tag in place
+      @router.emit_stream(tag.dup, es)
+    rescue BufferChunkOverflowError => e
+      $log.warn "Skipped records larger than the buffer chunk limit size in #{@topic_entry.topic}/#{@topic_entry.partition}", :tag => tag, :error => e.to_s
+    rescue *Fluent::KafkaPluginUtil::EmitErrors::UNRECOVERABLE_ERRORS => e
+      # Fetching these records again would fail in the same way and block the partition,
+      # for example when the output cannot format a record or the tag has invalid encoding.
+      # Other errors, such as a full buffer or an output that is down, may go away. Keep the offset for them.
+      if offsets.size > 1
+        # One record is enough to fail the whole stream. Emit the records one by one to skip only the ones that fail.
+        # A non-buffered output that wrote some of the records before it failed writes them again.
+        es.each_with_index { |(time, record), i|
+          emit_events(tag, Fluent::OneEventStream.new(time, record), [offsets[i]])
+        }
+      else
+        $log.warn "Skipped a record that could not be emitted in #{@topic_entry.topic}/#{@topic_entry.partition}", :tag => tag, :offset => offsets.first, :error => e
+      end
     end
   end
 
