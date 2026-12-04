@@ -82,6 +82,7 @@ class Fluent::KafkaGroupInput < Fluent::Input
   include Fluent::KafkaPluginUtil::SaslSettings
   include Fluent::KafkaPluginUtil::AwsIamSettings
   include Fluent::KafkaPluginUtil::MessageEncoding
+  include Fluent::KafkaPluginUtil::RecordTime
 
   class ForShutdown < StandardError
   end
@@ -160,10 +161,6 @@ class Fluent::KafkaGroupInput < Fluent::Input
       else
         @time_parser = Fluent::TextParser::TimeParser.new(@time_format)
       end
-    end
-
-    if @time_source == :record && defined?(Fluent::NumericTimeParser)
-      @float_numeric_parse = Fluent::NumericTimeParser.new(:float)
     end
   end
 
@@ -292,18 +289,7 @@ class Fluent::KafkaGroupInput < Fluent::Input
         when :now
           record_time = Fluent::Engine.now
         when :record
-          if parsed_time && !record.has_key?(@record_time_key)
-            record_time = parsed_time
-          elsif @time_format
-            if record.has_key?(@record_time_key)
-              record_time = @time_parser.parse(record[@record_time_key].to_s)
-            else
-              # Same as Fluentd parsers: use the current time if the time field is missing
-              record_time = Fluent::Engine.now
-            end
-          else
-            record_time = record[@record_time_key]
-          end
+          record_time = time_from_record(record, parsed_time)
         else
           log.fatal "BUG: invalid time_source: #{@time_source}"
         end
@@ -338,20 +324,7 @@ class Fluent::KafkaGroupInput < Fluent::Input
         when :now
           record_time = Fluent::Engine.now
         when :record
-          record_time = record[@record_time_key]
-
-          if parsed_time && !record.has_key?(@record_time_key)
-            record_time = parsed_time
-          elsif @time_format
-            if record.has_key?(@record_time_key)
-              record_time = @time_parser.parse(record_time.to_s)
-            else
-              # Same as Fluentd parsers: use the current time if the time field is missing
-              record_time = Fluent::Engine.now
-            end
-          elsif record_time.is_a?(Float) && @float_numeric_parse
-            record_time = @float_numeric_parse.parse(record_time)
-          end
+          record_time = time_from_record(record, parsed_time)
         else
           log.fatal "BUG: invalid time_source: #{@time_source}"
         end

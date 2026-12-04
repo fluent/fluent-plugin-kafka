@@ -10,6 +10,7 @@ class KafkaPluginUtilTest < Test::Unit::TestCase
     include Fluent::KafkaPluginUtil::SSLSettings
     include Fluent::KafkaPluginUtil::PartitionSettings
     include Fluent::KafkaPluginUtil::MessageEncoding
+    include Fluent::KafkaPluginUtil::RecordTime
     include RubyKafkaSSLParamsTestHelper
 
     def config_param
@@ -177,6 +178,58 @@ class KafkaPluginUtilTest < Test::Unit::TestCase
       record = (1..101).inject("value") { |value, _| {"nested" => value} }
       assert_raise(*Fluent::KafkaPluginUtil::EmitErrors::UNRECOVERABLE_ERRORS) do
         JSON.generate(record)
+      end
+    end
+
+    data("Integer" => [1700000000, Fluent::EventTime.new(1700000000)],
+         "Float" => [1700000000.5, Fluent::EventTime.new(1700000000, 500_000_000)],
+         "EventTime" => [Fluent::EventTime.new(1700000000, 1), Fluent::EventTime.new(1700000000, 1)])
+    def test_time_from_record_without_time_format(data)
+      value, expected = data
+      @record_time_key = 'time'
+      time = time_from_record({'time' => value, 'message' => 'record'}, nil)
+      assert_equal([Fluent::EventTime, expected.sec, expected.nsec], [time.class, time.sec, time.nsec])
+    end
+
+    data("time_format" => '%s',
+         "no time_format" => nil)
+    def test_time_from_record_uses_current_time_for_missing_time_field(time_format)
+      @record_time_key = 'time'
+      @time_parser = time_format && Fluent::TimeParser.new(time_format)
+      now = Fluent::EventTime.now
+      stub(Fluent::Engine).now { now }
+      assert_equal(now, time_from_record({'message' => 'no time'}, nil))
+    end
+
+    # A custom parser may remove the time field from the record
+    def test_time_from_record_uses_parsed_time_for_missing_time_field
+      @record_time_key = 'time'
+      parsed_time = Fluent::EventTime.new(1700000000)
+      assert_equal(parsed_time, time_from_record({'message' => 'record'}, parsed_time))
+    end
+
+    # A custom parser with keep_time_key true leaves the time field as text
+    def test_time_from_record_uses_parsed_time_for_text_without_time_format
+      @record_time_key = 'time'
+      parsed_time = Fluent::EventTime.new(1700000000)
+      assert_equal(parsed_time, time_from_record({'time' => '1700000000', 'message' => 'record'}, parsed_time))
+    end
+
+    def test_time_from_record_parses_time_field_with_time_format
+      @record_time_key = 'ts'
+      @time_parser = Fluent::TimeParser.new('%Y-%m-%d %H:%M:%S %z')
+      assert_equal(Fluent::EventTime.from_time(Time.utc(2020, 11, 11, 7, 58, 58)),
+                   time_from_record({'ts' => '2020-11-11 07:58:58 +0000'}, Fluent::EventTime.new(1700000000)))
+    end
+
+    data("String" => "1700000000",
+         "nil" => nil,
+         "true" => true,
+         "Hash" => {"sec" => 1700000000})
+    def test_time_from_record_rejects_value_that_is_not_a_number_without_time_format(value)
+      @record_time_key = 'time'
+      assert_raise_message(/"time" must be a number unless time_format is set/) do
+        time_from_record({'time' => value, 'message' => 'record'}, nil)
       end
     end
 

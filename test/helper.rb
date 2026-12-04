@@ -152,7 +152,7 @@ module EmitOneByOneTestHelper
     [router, copy.outputs]
   end
 
-  # Like out_file, cannot write a record without time
+  # Like an output that formats the field "time" with Time.at, cannot write a record without that field
   class RecordOutput
     attr_reader :written
 
@@ -162,8 +162,8 @@ module EmitOneByOneTestHelper
 
     def emit_events(tag, es)
       records = []
-      es.each { |time, record|
-        raise TypeError, "can't convert nil into an exact number" if time.nil?
+      es.each { |_time, record|
+        raise TypeError, "can't convert nil into an exact number" if record['time'].nil?
         records << record
       }
       @written.concat(records)
@@ -187,7 +187,7 @@ module EmitOneByOneTestHelper
     router
   end
 
-  # JSON payloads for time_source record. The 3rd one has no time, so RecordOutput cannot write it.
+  # JSON payloads for time_source record. The 3rd one has no field "time", so RecordOutput cannot write it.
   def parser_filter_payloads
     (1..5).map { |i|
       record = {'id' => i, 'log' => {'msg' => "hello #{i}"}.to_json}

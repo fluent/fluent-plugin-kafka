@@ -68,6 +68,7 @@ class Fluent::Plugin::RdKafkaGroupInput < Fluent::Plugin::Input
   include Fluent::KafkaPluginUtil::SaslSettings
   include Fluent::KafkaPluginUtil::RdkafkaSecuritySettings
   include Fluent::KafkaPluginUtil::MessageEncoding
+  include Fluent::KafkaPluginUtil::RecordTime
 
   class ForShutdown < StandardError
   end
@@ -301,18 +302,7 @@ class Fluent::Plugin::RdKafkaGroupInput < Fluent::Plugin::Input
               when :now
                 record_time = Fluent::Engine.now
               when :record
-                if parsed_time && !record.has_key?(@record_time_key)
-                  record_time = parsed_time
-                elsif @time_format
-                  if record.has_key?(@record_time_key)
-                    record_time = @time_parser.parse(record[@record_time_key].to_s)
-                  else
-                    # Same as Fluentd parsers: use the current time if the time field is missing
-                    record_time = Fluent::Engine.now
-                  end
-                else
-                  record_time = record[@record_time_key]
-                end
+                record_time = time_from_record(record, parsed_time)
               else
                 log.fatal "BUG: invalid time_source: #{@time_source}"
               end
