@@ -435,6 +435,56 @@ class KafkaInputTest < Test::Unit::TestCase
       assert_equal(3, watcher.instance_variable_get(:@next_offset))
     end
 
+    data("tag_source record" => [:record, 'app'],
+         "tag_source topic" => [:topic, TOPIC_NAME])
+    def test_consume_with_time_source_record_without_time_format(data)
+      tag_source, tag = data
+      messages = [
+        FakeMessage.new({'tag' => 'app', 'message' => 'record 1', 'time' => 1605081538}.to_json, nil, 0, Time.now),
+        FakeMessage.new({'tag' => 'app', 'message' => 'record 2', 'time' => 1605081538.5}.to_json, nil, 1, Time.now),
+        FakeMessage.new({'tag' => 'app', 'message' => 'record 3'}.to_json, nil, 2, Time.now),
+        FakeMessage.new({'tag' => 'app', 'message' => 'record 4', 'time' => '2020-11-11 07:58:58 +0000'}.to_json, nil, 3, Time.now),
+        FakeMessage.new({'tag' => 'app', 'message' => 'record 5', 'time' => nil}.to_json, nil, 4, Time.now),
+      ]
+      router = FakeRouter.new
+      now = Fluent::EventTime.now
+      stub(Fluent::Engine).now { now }
+      watcher = create_topic_watcher(messages, router, tag_source: tag_source, time_source: :record)
+      watcher.consume
+
+      assert_equal([[tag, ['record 1', 'record 2', 'record 3']]],
+                   router.emitted.map { |t, records| [t, records.map { |r| r['message'] }] })
+      assert_equal([Fluent::EventTime] * 3, router.emitted_times.map(&:class))
+      assert_equal([[1605081538, 0], [1605081538, 500_000_000], [now.sec, now.nsec]],
+                   router.emitted_times.map { |t| [t.sec, t.nsec] })
+      parser_errors = $log.out.logs.select { |log| log.include?("parser error in #{TOPIC_NAME}/0") }
+      assert_equal(['offset=3', 'offset=4'], parser_errors.map { |log| log[/offset=\d+/] })
+      assert_equal(5, watcher.instance_variable_get(:@next_offset))
+    end
+
+    def test_consume_with_time_source_record_and_custom_parser_keeping_time_key_without_time_format
+      input = create_driver(%[
+        @type kafka
+        brokers localhost:9092
+        format regexp
+        expression /^(?<time>\\d+) (?<message>.*)$/
+        time_type unixtime
+        keep_time_key true
+        time_source record
+        topics #{TOPIC_NAME}
+      ]).instance
+      messages = [FakeMessage.new('1605081538 record 1', nil, 0, Time.now)]
+      router = FakeRouter.new
+      watcher = create_topic_watcher(messages, router, tag_source: :topic, time_source: :record,
+                                     time_parser: input.instance_variable_get(:@time_parser),
+                                     parser: input.instance_variable_get(:@parser_proc))
+      watcher.consume
+
+      assert_equal([[TOPIC_NAME, [{'time' => '1605081538', 'message' => 'record 1'}]]], router.emitted)
+      assert_equal([Fluent::EventTime], router.emitted_times.map(&:class))
+      assert_equal([1605081538], router.emitted_times.map(&:sec))
+    end
+
     data("time key removed by the parser" => ["", false],
          "keep_time_key" => ["keep_time_key true", true])
     def test_consume_with_time_source_record_and_custom_parser(data)

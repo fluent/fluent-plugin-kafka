@@ -70,6 +70,39 @@ module Fluent
       end
     end
 
+    module RecordTime
+      # Returns the event time of a record for `time_source record`. Uses
+      # @record_time_key and @time_parser of the input. parsed_time is the time
+      # that a custom parser yielded for the record, or nil.
+      def time_from_record(record, parsed_time)
+        unless record.has_key?(@record_time_key)
+          # The custom parser may have removed the time field from the record,
+          # so use the time it parsed. Otherwise, use the current time, as
+          # Fluentd parsers do when the time field is missing.
+          return parsed_time || Fluent::Engine.now
+        end
+
+        value = record[@record_time_key]
+        return @time_parser.parse(value.to_s) if @time_parser
+        # Fluentd v0.12 has no EventTime, and takes the value as it is
+        return value unless defined?(Fluent::EventTime)
+
+        case value
+        when Fluent::EventTime
+          value
+        when Integer, Float
+          # Same as `time_type float` of Fluentd parsers
+          (@numeric_time_parser ||= Fluent::NumericTimeParser.new(:float)).parse(value)
+        else
+          # A custom parser with keep_time_key true leaves the time field in the
+          # record as text, so use the time it parsed.
+          return parsed_time if parsed_time
+
+          raise Fluent::TimeParser::TimeParseError, "#{@record_time_key.inspect} must be a number unless time_format is set, but got #{value.inspect}"
+        end
+      end
+    end
+
     module AwsIamSettings
       def self.included(klass)
         klass.instance_eval do

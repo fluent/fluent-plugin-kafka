@@ -268,6 +268,7 @@ class Fluent::KafkaInput < Fluent::Input
 
   class TopicWatcher < Coolio::TimerWatcher
     include Fluent::KafkaPluginUtil::MessageEncoding
+    include Fluent::KafkaPluginUtil::RecordTime
 
     def initialize(topic_entry, kafka, interval, parser, add_prefix, add_suffix, offset_manager, router, kafka_message_key, time_source, record_time_key, time_parser, tag_source, record_tag_key, options={})
       @topic_entry = topic_entry
@@ -339,20 +340,7 @@ class Fluent::KafkaInput < Fluent::Input
           when :now
             record_time = Fluent::Engine.now
           when :record
-            # The custom parser may have removed the time field from the
-            # record, so use the time it parsed when the field is gone.
-            if parsed_time && !record.has_key?(@record_time_key)
-              record_time = parsed_time
-            elsif @time_parser
-              if record.has_key?(@record_time_key)
-                record_time = @time_parser.parse(record[@record_time_key].to_s)
-              else
-                # Same as Fluentd parsers: use the current time if the time field is missing
-                record_time = Fluent::Engine.now
-              end
-            else
-              record_time = record[@record_time_key]
-            end
+            record_time = time_from_record(record, parsed_time)
           else
             $log.fatal "BUG: invalid time_source: #{@time_source}"
           end
