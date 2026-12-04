@@ -160,7 +160,7 @@ class KafkaInputTest < Test::Unit::TestCase
     def create_topic_watcher(messages, router, tag_source: :record, add_prefix: nil, add_suffix: nil, time_source: :now, time_parser: nil, parser: nil, kafka_message_key: nil)
       kafka = Object.new
       kafka.define_singleton_method(:fetch_messages) { |**args| messages }
-      parser ||= Proc.new { |msg, te| JSON.parse(msg.value) }
+      parser ||= Proc.new { |msg, te, &block| block.call(nil, JSON.parse(msg.value)) }
 
       Fluent::KafkaInput::TopicWatcher.new(
         Fluent::KafkaInput::TopicEntry.new(TOPIC_NAME, 0, 0),
@@ -534,6 +534,61 @@ class KafkaInputTest < Test::Unit::TestCase
       assert_equal([[TOPIC_NAME, expected.map { |m| {'message' => m} }]], router.emitted)
       assert_equal(skipped_offsets.map { |o| ["skipped data that was not parsed into a record in #{TOPIC_NAME}/0", o] }, warnings)
       assert_equal(values.size, watcher.instance_variable_get(:@next_offset))
+    end
+
+    def fake_parser
+      create_driver(%[
+        @type kafka
+        brokers localhost:9092
+        format fake
+        topics #{TOPIC_NAME}
+      ]).instance.instance_variable_get(:@parser_proc)
+    end
+
+    def test_consume_custom_parser_events
+      values = ['return', 'yield and return', 'no event', 'yield and raise', 'yield twice']
+      messages = values.each_with_index.map { |v, i| FakeMessage.new(v, nil, i, Time.now) }
+      router = FakeRouter.new
+      warnings = []
+      stub($log).warn { |message, options| warnings << [message, options[:error], options[:offset]] }
+      create_topic_watcher(messages, router, tag_source: :topic, parser: fake_parser).consume
+
+      assert_equal([[TOPIC_NAME, ['returned', 'yielded', 'before error', 'first', 'second']]],
+                   router.emitted.map { |tag, records| [tag, records.map { |r| r['message'] }] })
+      assert_equal([["parser error in #{TOPIC_NAME}/0", 'broken message', 3]], warnings)
+    end
+
+    def test_consume_copies_key_for_each_event
+      router = FakeRouter.new
+      create_topic_watcher([FakeMessage.new('yield twice', 'key'.b, 0, Time.now)], router,
+                           tag_source: :topic, parser: fake_parser, kafka_message_key: 'key').consume
+
+      keys = router.emitted[0][1].map { |r| r['key'] }
+      assert_equal(['key', 'key'], keys)
+      assert_not_same(keys[0], keys[1])
+    end
+
+    # The driver replaces the logger of the plugin, so this test does not use it.
+    data("error" => ['error', 0], "info" => ['info', 1])
+    def test_log_level_applies_to_skipped_data(data)
+      log_level, expected = data
+      input = Fluent::KafkaInput.new
+      input.configure(config_element('source', '', {
+        '@log_level' => log_level,
+        'brokers' => 'localhost:9092',
+        'format' => 'regexp',
+        'expression' => '/^(?<message>foo.*)$/',
+        'topics' => TOPIC_NAME,
+      }))
+      kafka = Object.new
+      stub(kafka).fetch_messages { [FakeMessage.new('bar', nil, 5, Time.now)] }
+      stub(Kafka).new { kafka }
+      input.define_singleton_method(:run) {} # The test calls consume by itself.
+      input.start
+      input.instance_variable_get(:@topic_watchers)[0].consume
+
+      warnings = $log.out.logs.select { |log| log.include?('skipped data') && log.include?('value="bar" offset=5') }
+      assert_equal(expected, warnings.size)
     end
 
     data("text" => ["text", "あ", "\xFF"],

@@ -374,6 +374,38 @@ class KafkaGroupInputTest < Test::Unit::TestCase
       end
     end
 
+    data("topic tag" => false, "record tag" => true)
+    def test_custom_parser_events(with_record_tag)
+      emitted = process(%[
+        brokers localhost:9092
+        consumer_group fluentd
+        format fake
+        topics #{TOPIC_NAME}
+      ], ['return', 'yield and return', 'no event', 'yield and raise', 'yield twice'], with_record_tag: with_record_tag)
+
+      assert_equal(['returned', 'yielded', 'before error', 'first', 'second'], emitted.map { |_, _, r| r['message'] })
+      assert_equal(['offset=3'], @driver.logs.select { |log| log.include?('broken message') }.map { |log| log[/offset=\d+/] })
+      assert_false @driver.logs.any? { |log| log.include?('skipped data') }
+    end
+
+    data("topic tag" => false, "record tag" => true)
+    def test_copies_key_and_headers_for_each_event(with_record_tag)
+      stub(self).message { FakeMessage.new('yield twice', 'key'.b, 0, Time.now, {'header' => 'value'.b}) }
+      emitted = process(%[
+        brokers localhost:9092
+        consumer_group fluentd
+        format fake
+        kafka_message_key key
+        add_headers true
+        topics #{TOPIC_NAME}
+      ], ['yield twice'], with_record_tag: with_record_tag)
+
+      first, second = emitted.map { |_, _, r| r }
+      assert_equal(['key', 'value'] * 2, [first, second].flat_map { |r| r.values_at('key', 'header') })
+      assert_not_same(first['key'], second['key'])
+      assert_not_same(first['header'], second['header'])
+    end
+
     # Each event has its own time.
     def test_multiline_parser_time
       emitted = process(%[

@@ -171,25 +171,30 @@ class Fluent::KafkaGroupInput < Fluent::Input
       begin
         require 'oj'
         Oj.default_options = Fluent::DEFAULT_OJ_OPTIONS
-        Proc.new { |msg| Oj.load(msg.value) }
+        Proc.new { |msg, &block| block.call(nil, Oj.load(msg.value)) }
       rescue LoadError
         require 'json'
-        Proc.new { |msg| JSON.parse(msg.value, allow_duplicate_key: true) }
+        Proc.new { |msg, &block| block.call(nil, JSON.parse(msg.value, allow_duplicate_key: true)) }
       end
     when 'ltsv'
       require 'ltsv'
-      Proc.new { |msg| LTSV.parse(as_utf8(msg.value), {:symbolize_keys => false}).first }
+      Proc.new { |msg, &block| block.call(nil, LTSV.parse(as_utf8(msg.value), {:symbolize_keys => false}).first) }
     when 'msgpack'
       require 'msgpack'
-      Proc.new { |msg| MessagePack.unpack(msg.value) }
+      Proc.new { |msg, &block| block.call(nil, MessagePack.unpack(msg.value)) }
     when 'text'
-      Proc.new { |msg| {@message_key => as_utf8(msg.value)} }
+      Proc.new { |msg, &block| block.call(nil, {@message_key => as_utf8(msg.value)}) }
     else
       @custom_parser = Fluent::Plugin.new_parser(conf['format'])
       @custom_parser.configure(conf)
       Proc.new { |msg, &block|
-        @custom_parser.parse(as_utf8(msg.value), &block)
-        nil
+        yielded = false
+        record = @custom_parser.parse(as_utf8(msg.value)) { |time, r|
+          yielded = true
+          block.call(time, r)
+        }
+        # Some custom parsers return the record and do not call the block.
+        block.call(nil, record) if !yielded && record.is_a?(Hash)
       }
     end
   end
@@ -269,27 +274,23 @@ class Fluent::KafkaGroupInput < Fluent::Input
     end
   end
 
-  # Yields each event of the messages. The custom parser yields its events, and
-  # it can yield more than one for a message, or a nil record for text that does
-  # not match. The other formats return the record.
+  # Yields each event of the messages. The parser Proc yields the time and the record
+  # of each event. The custom parser can yield more than one event for a message, or
+  # a nil record for text that does not match. The time is nil for the other formats.
   def each_event(batch)
     batch.messages.each { |msg|
-      events = []
       begin
-        returned_record = @parser_proc.call(msg) { |time, record| events << [time, record] }
-        events << [nil, returned_record] if events.empty?
+        @parser_proc.call(msg) { |time, record|
+          if record.nil?
+            log.warn "skipped data that was not parsed into a record in #{batch.topic}/#{batch.partition}", :value => msg.value, :offset => msg.offset
+            next
+          end
+          yield msg, time, record
+        }
       rescue => e
         log.warn "parser error in #{batch.topic}/#{batch.partition}", :error => e.to_s, :value => msg.value, :offset => msg.offset
         log.debug_backtrace
       end
-
-      events.each { |time, record|
-        if record.nil?
-          log.warn "skipped data that was not parsed into a record in #{batch.topic}/#{batch.partition}", :value => msg.value, :offset => msg.offset
-          next
-        end
-        yield msg, time, record
-      }
     }
   end
 
@@ -327,11 +328,11 @@ class Fluent::KafkaGroupInput < Fluent::Input
           log.fatal "BUG: invalid time_source: #{@time_source}"
         end
         if @kafka_message_key
-          record[@kafka_message_key] = as_utf8(msg.key)
+          record[@kafka_message_key] = as_utf8(msg.key).dup
         end
         if @add_headers
           msg.headers.each_pair { |k, v|
-            record[as_utf8(k)] = as_utf8(v)
+            record[as_utf8(k)] = as_utf8(v).dup
           }
         end
         es[tag].add(record_time, record)
@@ -380,11 +381,11 @@ class Fluent::KafkaGroupInput < Fluent::Input
           log.fatal "BUG: invalid time_source: #{@time_source}"
         end
         if @kafka_message_key
-          record[@kafka_message_key] = as_utf8(msg.key)
+          record[@kafka_message_key] = as_utf8(msg.key).dup
         end
         if @add_headers
           msg.headers.each_pair { |k, v|
-            record[as_utf8(k)] = as_utf8(v)
+            record[as_utf8(k)] = as_utf8(v).dup
           }
         end
         es.add(record_time, record)

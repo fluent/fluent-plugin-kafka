@@ -150,45 +150,50 @@ class Fluent::KafkaInput < Fluent::Input
       begin
         require 'oj'
         Oj.default_options = Fluent::DEFAULT_OJ_OPTIONS
-        Proc.new { |msg, te|
+        Proc.new { |msg, te, &block|
           r = Oj.load(msg.value)
           add_offset_in_hash(r, te, msg.offset) if @add_offset_in_record
-          r
+          block.call(nil, r)
         }
       rescue LoadError
         require 'json'
-        Proc.new { |msg, te|
+        Proc.new { |msg, te, &block|
           r = JSON.parse(msg.value, allow_duplicate_key: true)
           add_offset_in_hash(r, te, msg.offset) if @add_offset_in_record
-          r
+          block.call(nil, r)
         }
       end
     when 'ltsv'
       require 'ltsv'
-      Proc.new { |msg, te|
+      Proc.new { |msg, te, &block|
         r = LTSV.parse(as_utf8(msg.value), {:symbolize_keys => false}).first
         add_offset_in_hash(r, te, msg.offset) if @add_offset_in_record
-        r
+        block.call(nil, r)
       }
     when 'msgpack'
       require 'msgpack'
-      Proc.new { |msg, te|
+      Proc.new { |msg, te, &block|
         r = MessagePack.unpack(msg.value)
         add_offset_in_hash(r, te, msg.offset) if @add_offset_in_record
-        r
+        block.call(nil, r)
       }
     when 'text'
-      Proc.new { |msg, te|
+      Proc.new { |msg, te, &block|
         r = {@message_key => as_utf8(msg.value)}
         add_offset_in_hash(r, te, msg.offset) if @add_offset_in_record
-        r
+        block.call(nil, r)
       }
     else
       @custom_parser = Fluent::Plugin.new_parser(conf['format'])
       @custom_parser.configure(conf)
       Proc.new { |msg, te, &block|
-        @custom_parser.parse(as_utf8(msg.value), &block)
-        nil
+        yielded = false
+        record = @custom_parser.parse(as_utf8(msg.value)) { |time, r|
+          yielded = true
+          block.call(time, r)
+        }
+        # Some custom parsers return the record and do not call the block.
+        block.call(nil, record) if !yielded && record.is_a?(Hash)
       }
     end
   end
@@ -241,7 +246,8 @@ class Fluent::KafkaInput < Fluent::Input
         @time_parser,
         @tag_source,
         @record_tag_key,
-        opt)
+        opt,
+        log: log)
     }
     @topic_watchers.each {|tw|
       tw.attach(@loop)
@@ -267,7 +273,7 @@ class Fluent::KafkaInput < Fluent::Input
   class TopicWatcher < Coolio::TimerWatcher
     include Fluent::KafkaPluginUtil::MessageEncoding
 
-    def initialize(topic_entry, kafka, interval, parser, add_prefix, add_suffix, offset_manager, router, kafka_message_key, time_source, record_time_key, time_parser, tag_source, record_tag_key, options={})
+    def initialize(topic_entry, kafka, interval, parser, add_prefix, add_suffix, offset_manager, router, kafka_message_key, time_source, record_time_key, time_parser, tag_source, record_tag_key, options={}, log: $log)
       @topic_entry = topic_entry
       @kafka = kafka
       @callback = method(:consume)
@@ -283,6 +289,7 @@ class Fluent::KafkaInput < Fluent::Input
       @time_parser = time_parser
       @tag_source = tag_source
       @record_tag_key = record_tag_key
+      @log = log
 
       @next_offset = @topic_entry.offset
       if @topic_entry.offset == -1 && offset_manager
@@ -353,7 +360,7 @@ class Fluent::KafkaInput < Fluent::Input
             $log.fatal "BUG: invalid time_source: #{@time_source}"
           end
           if @kafka_message_key
-            record[@kafka_message_key] = as_utf8(msg.key)
+            record[@kafka_message_key] = as_utf8(msg.key).dup
           end
           event_streams[tag] ||= Fluent::MultiEventStream.new
           event_streams[tag].add(record_time, record)
@@ -386,27 +393,23 @@ class Fluent::KafkaInput < Fluent::Input
 
     private
 
-    # Yields each event of the messages. The custom parser yields its events, and
-    # it can yield more than one for a message, or a nil record for text that does
-    # not match. The other formats return the record.
+    # Yields each event of the messages. The parser Proc yields the time and the record
+    # of each event. The custom parser can yield more than one event for a message, or
+    # a nil record for text that does not match. The time is nil for the other formats.
     def each_event(messages)
       messages.each { |msg|
-        events = []
         begin
-          returned_record = @parser.call(msg, @topic_entry) { |time, record| events << [time, record] }
-          events << [nil, returned_record] if events.empty?
+          @parser.call(msg, @topic_entry) { |time, record|
+            if record.nil?
+              @log.warn "skipped data that was not parsed into a record in #{@topic_entry.topic}/#{@topic_entry.partition}", :value => msg.value, :offset => msg.offset
+              next
+            end
+            yield msg, time, record
+          }
         rescue => e
           $log.warn "parser error in #{@topic_entry.topic}/#{@topic_entry.partition}", :error => e.to_s, :value => msg.value, :offset => msg.offset
           $log.debug_backtrace
         end
-
-        events.each { |time, record|
-          if record.nil?
-            $log.warn "skipped data that was not parsed into a record in #{@topic_entry.topic}/#{@topic_entry.partition}", :value => msg.value, :offset => msg.offset
-            next
-          end
-          yield msg, time, record
-        }
       }
     end
   end

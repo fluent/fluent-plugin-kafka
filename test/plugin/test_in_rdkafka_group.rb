@@ -385,11 +385,11 @@ class RdkafkaGroupInputTest < Test::Unit::TestCase
       end
     end
 
-    def consume(conf, payloads)
+    def consume(conf, payloads, key: nil, headers: {})
       d = @driver = create_driver(conf)
       router = FakeRouter.new
       stub(d.instance).router { router }
-      messages = payloads.each_with_index.map { |p, i| FakeMessage.new(TOPIC_NAME, 0, p, nil, i, Time.now, {}) }
+      messages = payloads.each_with_index.map { |p, i| FakeMessage.new(TOPIC_NAME, 0, p, key, i, Time.now, headers) }
       d.instance.instance_variable_set(:@consumer, FakeConsumer.new(d.instance, messages))
       d.instance.run
       router.emitted
@@ -503,6 +503,38 @@ class RdkafkaGroupInputTest < Test::Unit::TestCase
       assert_equal(expected.map { |m| [TOPIC_NAME, {'message' => m}] }, emitted.map { |tag, _, r| [tag, r] })
       warnings = @driver.logs.select { |log| log.include?("skipped data that was not parsed into a record in #{TOPIC_NAME}/0") }
       assert_equal(skipped_offsets.map { |o| "offset=#{o}" }, warnings.map { |log| log[/offset=\d+/] })
+    end
+
+    def test_custom_parser_events
+      emitted = consume(%[
+        topics #{TOPIC_NAME}
+        kafka_configs {"bootstrap.servers": "localhost:9092", "group.id": "test_group"}
+        <parse>
+          @type fake
+        </parse>
+      ], ['return', 'yield and return', 'no event', 'yield and raise', 'yield twice'])
+
+      assert_equal(['returned', 'yielded', 'before error', 'first', 'second'], emitted.map { |_, _, r| r['message'] })
+      assert_equal(['offset=3'], @driver.logs.select { |log| log.include?('broken message') }.map { |log| log[/offset=\d+/] })
+      assert_false @driver.logs.any? { |log| log.include?('skipped data') }
+    end
+
+    def test_copies_key_and_headers_for_each_event
+      emitted = consume(%[
+        topics #{TOPIC_NAME}
+        kafka_configs {"bootstrap.servers": "localhost:9092", "group.id": "test_group"}
+        kafka_message_key key
+        add_headers true
+        <parse>
+          @type fake
+        </parse>
+      ], ['yield twice'], key: 'key'.b, headers: {'header' => 'value'.b, 'repeated' => ['a'.b]})
+
+      first, second = emitted.map { |_, _, r| r }
+      assert_equal(['key', 'value', ['a']] * 2, [first, second].flat_map { |r| r.values_at('key', 'header', 'repeated') })
+      assert_not_same(first['key'], second['key'])
+      assert_not_same(first['header'], second['header'])
+      assert_not_same(first['repeated'][0], second['repeated'][0])
     end
 
     def test_missing_time_key_uses_current_time
