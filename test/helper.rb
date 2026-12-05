@@ -113,3 +113,26 @@ module RubyKafkaSSLParamsTestHelper
   class KafkaNewCalled < StandardError
   end
 end
+
+# A custom parser that does what the message says.
+class FakeParser < Fluent::Plugin::Parser
+  Fluent::Plugin.register_parser('fake', self)
+
+  def parse(text)
+    case text
+    when 'return'
+      {'message' => 'returned'}
+    when 'yield and return'
+      yield nil, {'message' => 'yielded'}
+      {'message' => 'returned'}
+    when 'yield twice'
+      yield nil, {'message' => 'first'}
+      yield nil, {'message' => 'second'}
+    when 'yield and raise'
+      yield nil, {'message' => 'before error'}
+      raise 'broken message'
+    when 'no event'
+      nil
+    end
+  end
+end

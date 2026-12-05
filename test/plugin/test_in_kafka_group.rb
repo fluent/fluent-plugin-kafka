@@ -342,6 +342,87 @@ class KafkaGroupInputTest < Test::Unit::TestCase
       assert_true @driver.logs.any? { |log| log.include?("parser error") && log.include?("bad") }
     end
 
+    data("regexp" => [%[
+           format regexp
+           expression /^(?<tag>app) (?<message>foo.*)$/
+         ], ['app foo1', 'bar', 'app foo2'], ['foo1', 'foo2'], [1]],
+         "multiline" => [%[
+           format multiline
+           format_firstline /^app/
+           format1 /^(?<tag>app) (?<message>foo.*)$/
+         ], ['app foo1', 'bar', 'app foo2'], ['foo1', 'foo2'], [1]],
+         "multiline with several events in a message" => [%[
+           format multiline
+           format1 /^(?<tag>app) (?<message>foo\\d)$/
+         ], ["app foo1\napp foo2", "app foo3\nbar"], ['foo1', 'foo2', 'foo3'], [1]],
+         "json null" => ["format json", ['{"tag":"app","message":"foo1"}', 'null'], ['foo1'], [1]])
+    def test_emits_only_parsed_records(data)
+      parser_conf, values, expected, skipped_offsets = data
+      [false, true].each do |with_record_tag|
+        emitted = process(%[
+          brokers localhost:9092
+          consumer_group fluentd
+          #{parser_conf}
+          #{with_record_tag ? 'tag_source record' : ''}
+          topics #{TOPIC_NAME}
+        ], values, with_record_tag: with_record_tag)
+
+        assert_equal(expected.map { |m| [with_record_tag ? 'app' : TOPIC_NAME, {'tag' => 'app', 'message' => m}] },
+                     emitted.map { |tag, _, r| [tag, r] })
+        warnings = @driver.logs.select { |log| log.include?("skipped data that was not parsed into a record in #{TOPIC_NAME}/0") }
+        assert_equal(skipped_offsets.map { |o| "offset=#{o}" }, warnings.map { |log| log[/offset=\d+/] })
+      end
+    end
+
+    data("topic tag" => false, "record tag" => true)
+    def test_custom_parser_events(with_record_tag)
+      emitted = process(%[
+        brokers localhost:9092
+        consumer_group fluentd
+        format fake
+        topics #{TOPIC_NAME}
+      ], ['return', 'yield and return', 'no event', 'yield and raise', 'yield twice'], with_record_tag: with_record_tag)
+
+      assert_equal(['returned', 'yielded', 'before error', 'first', 'second'], emitted.map { |_, _, r| r['message'] })
+      assert_equal(['offset=3'], @driver.logs.select { |log| log.include?('broken message') }.map { |log| log[/offset=\d+/] })
+      assert_false @driver.logs.any? { |log| log.include?('skipped data') }
+    end
+
+    data("topic tag" => false, "record tag" => true)
+    def test_copies_key_and_headers_for_each_event(with_record_tag)
+      stub(self).message { FakeMessage.new('yield twice', 'key'.b, 0, Time.now, {'header' => 'value'.b}) }
+      emitted = process(%[
+        brokers localhost:9092
+        consumer_group fluentd
+        format fake
+        kafka_message_key key
+        add_headers true
+        topics #{TOPIC_NAME}
+      ], ['yield twice'], with_record_tag: with_record_tag)
+
+      first, second = emitted.map { |_, _, r| r }
+      assert_equal(['key', 'value'] * 2, [first, second].flat_map { |r| r.values_at('key', 'header') })
+      assert_not_same(first['key'], second['key'])
+      assert_not_same(first['header'], second['header'])
+    end
+
+    # Each event has its own time.
+    def test_multiline_parser_time
+      emitted = process(%[
+        brokers localhost:9092
+        consumer_group fluentd
+        format multiline
+        format1 /^(?<time>\\S+) (?<message>foo\\d)$/
+        time_source record
+        time_format %Y-%m-%dT%H:%M:%S%z
+        topics #{TOPIC_NAME}
+      ], ["2020-11-11T07:58:58+0000 foo1\n2020-11-11T07:59:00+0000 foo2"])
+
+      assert_equal([[Fluent::EventTime.from_time(Time.utc(2020, 11, 11, 7, 58, 58)), {'message' => 'foo1'}],
+                    [Fluent::EventTime.from_time(Time.utc(2020, 11, 11, 7, 59, 0)), {'message' => 'foo2'}]],
+                   emitted.map { |_, t, r| [t, r] })
+    end
+
     data("topic tag" => false, "record tag" => true)
     def test_missing_time_key_uses_current_time(with_record_tag)
       conf = %[
