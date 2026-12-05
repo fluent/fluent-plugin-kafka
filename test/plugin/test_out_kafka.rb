@@ -46,6 +46,92 @@ class KafkaOutputTest < Test::Unit::TestCase
     d = create_driver
   end
 
+  class BufferOverflowProducer
+    attr_reader :delivered
+
+    def initialize(max_bytesize: nil, broker_max_bytesize: nil, broker_error: Kafka::MessageSizeTooLarge)
+      @buffer = []
+      @delivered = []
+      @max_bytesize = max_bytesize
+      @broker_max_bytesize = broker_max_bytesize
+      @broker_error = broker_error
+    end
+
+    def produce(value, **opts)
+      raise Kafka::BufferOverflow, "Cannot produce to test, max buffer size (1 messages) reached" unless @buffer.empty?
+      raise Kafka::BufferOverflow, "Cannot produce to test, max buffer bytesize reached" if @max_bytesize && value.bytesize >= @max_bytesize
+      @buffer << value
+    end
+
+    def deliver_messages
+      if @broker_max_bytesize && @buffer.any? { |value| value.bytesize > @broker_max_bytesize }
+        raise @broker_error, "Message too large for the broker"
+      end
+      @delivered.concat(@buffer)
+      @buffer.clear
+    end
+
+    def clear_buffer
+      @buffer.clear
+    end
+
+    def shutdown
+    end
+  end
+
+  def test_emit_keeps_the_record_that_hit_buffer_overflow
+    d = create_driver
+    producer = BufferOverflowProducer.new
+    kafka = Object.new
+    kafka.define_singleton_method(:producer) { |**opts| producer }
+    d.instance.instance_variable_set(:@kafka, kafka)
+
+    es = Fluent::MultiEventStream.new
+    es.add(0, {"message" => "first"})
+    es.add(0, {"message" => "second"})
+    d.instance.emit("test", es, Fluent::NullOutputChain.instance)
+
+    assert_equal ['{"message":"first"}', '{"message":"second"}'], producer.delivered
+  end
+
+  def test_emit_skips_the_record_that_does_not_fit_in_the_empty_buffer
+    d = create_driver
+    producer = BufferOverflowProducer.new(max_bytesize: 100)
+    kafka = Object.new
+    kafka.define_singleton_method(:producer) { |**opts| producer }
+    d.instance.instance_variable_set(:@kafka, kafka)
+
+    es = Fluent::MultiEventStream.new
+    es.add(0, {"m" => "a"})
+    es.add(0, {"m" => "b" * 200})
+    es.add(0, {"m" => "c"})
+    assert_nothing_raised do
+      d.instance.emit("test", es, Fluent::NullOutputChain.instance)
+    end
+
+    assert_equal ['{"m":"a"}', '{"m":"c"}'], producer.delivered
+  end
+
+  data("MessageSizeTooLarge" => Kafka::MessageSizeTooLarge,
+       "RecordListTooLarge" => Kafka::RecordListTooLarge)
+  def test_emit_skips_the_record_that_the_broker_rejects_as_too_large(broker_error)
+    d = create_driver
+    producer = BufferOverflowProducer.new(broker_max_bytesize: 100, broker_error: broker_error)
+    kafka = Object.new
+    kafka.define_singleton_method(:producer) { |**opts| producer }
+    d.instance.instance_variable_set(:@kafka, kafka)
+
+    es = Fluent::MultiEventStream.new
+    es.add(0, {"m" => "a"})
+    es.add(0, {"m" => "b" * 200})
+    es.add(0, {"m" => "c"})
+    assert_nothing_raised do
+      d.instance.emit("test", es, Fluent::NullOutputChain.instance)
+    end
+
+    assert_equal ['{"m":"a"}', '{"m":"c"}'], producer.delivered
+  end
+
   data("crc32" => "crc32",
       "murmur2" => "murmur2")
   def test_partitioner_hash_function(data)
