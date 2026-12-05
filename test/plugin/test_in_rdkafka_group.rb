@@ -524,7 +524,10 @@ class RdkafkaGroupInputTest < Test::Unit::TestCase
       assert_equal(['offset=3', 'offset=4'], parser_errors.map { |log| log[/offset=\d+/] })
     end
 
-    def test_custom_parser_keeps_time_key_without_time_format
+    data("time key removed by the parser" => ["", false],
+         "keep_time_key" => ["keep_time_key true", true])
+    def test_custom_parser_time_without_time_format(data)
+      extra_conf, keeps_time_key = data
       conf = %[
         topics #{TOPIC_NAME}
         kafka_configs {"bootstrap.servers": "localhost:9092", "group.id": "test_group"}
@@ -533,13 +536,50 @@ class RdkafkaGroupInputTest < Test::Unit::TestCase
           @type regexp
           expression /^(?<time>\\d+) (?<message>.*)$/
           time_type unixtime
-          keep_time_key true
+          #{extra_conf}
         </parse>
       ]
       emitted = consume(conf, ['1605081538 record 1'])
 
-      assert_equal([{'time' => '1605081538', 'message' => 'record 1'}], emitted.map { |_, _, r| r })
+      assert_equal(['record 1'], emitted.map { |_, _, r| r['message'] })
+      assert_equal([keeps_time_key], emitted.map { |_, _, r| r.has_key?('time') })
       assert_equal([[Fluent::EventTime, 1605081538]], emitted.map { |_, t, _| [t.class, t.sec] })
+    end
+
+    # Fluentd parsers yield the current time when they find no time in the message.
+    # It must not take the place of a time field that is not a number.
+    def test_custom_parser_finding_no_time_skips_time_field_without_time_format
+      conf = %[
+        topics #{TOPIC_NAME}
+        kafka_configs {"bootstrap.servers": "localhost:9092", "group.id": "test_group"}
+        time_source record
+        <parse>
+          @type csv
+          keys time,message
+        </parse>
+      ]
+      emitted = consume(conf, ['1605081538,record 1', 'not-a-time,record 2'])
+
+      assert_equal([], emitted)
+      parser_errors = @driver.logs.select { |log| log.include?("parser error in #{TOPIC_NAME}/0") }
+      assert_equal(['offset=0', 'offset=1'], parser_errors.map { |log| log[/offset=\d+/] })
+    end
+
+    def test_custom_parser_finding_no_time_uses_current_time_for_missing_time_field
+      conf = %[
+        topics #{TOPIC_NAME}
+        kafka_configs {"bootstrap.servers": "localhost:9092", "group.id": "test_group"}
+        time_source record
+        <parse>
+          @type none
+        </parse>
+      ]
+      now = Fluent::EventTime.now
+      stub(Fluent::Engine).now { now }
+      emitted = consume(conf, ['record 1'])
+
+      assert_equal([{'message' => 'record 1'}], emitted.map { |_, _, r| r })
+      assert_equal([[now.sec, now.nsec]], emitted.map { |_, t, _| [t.sec, t.nsec] })
     end
   end
 

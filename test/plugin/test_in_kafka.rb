@@ -462,14 +462,17 @@ class KafkaInputTest < Test::Unit::TestCase
       assert_equal(5, watcher.instance_variable_get(:@next_offset))
     end
 
-    def test_consume_with_time_source_record_and_custom_parser_keeping_time_key_without_time_format
+    data("time key removed by the parser" => ["", false],
+         "keep_time_key" => ["keep_time_key true", true])
+    def test_consume_with_time_source_record_and_custom_parser_without_time_format(data)
+      extra_conf, keeps_time_key = data
       input = create_driver(%[
         @type kafka
         brokers localhost:9092
         format regexp
         expression /^(?<time>\\d+) (?<message>.*)$/
         time_type unixtime
-        keep_time_key true
+        #{extra_conf}
         time_source record
         topics #{TOPIC_NAME}
       ]).instance
@@ -480,9 +483,56 @@ class KafkaInputTest < Test::Unit::TestCase
                                      parser: input.instance_variable_get(:@parser_proc))
       watcher.consume
 
-      assert_equal([[TOPIC_NAME, [{'time' => '1605081538', 'message' => 'record 1'}]]], router.emitted)
+      assert_equal([[TOPIC_NAME, ['record 1']]],
+                   router.emitted.map { |tag, records| [tag, records.map { |r| r['message'] }] })
+      assert_equal([keeps_time_key], router.emitted[0][1].map { |r| r.has_key?('time') })
       assert_equal([Fluent::EventTime], router.emitted_times.map(&:class))
       assert_equal([1605081538], router.emitted_times.map(&:sec))
+    end
+
+    # Fluentd parsers yield the current time when they find no time in the message.
+    # It must not take the place of a time field that is not a number.
+    def test_consume_with_time_source_record_and_custom_parser_finding_no_time_skips_time_field_without_time_format
+      input = create_driver(%[
+        @type kafka
+        brokers localhost:9092
+        format csv
+        keys time,message
+        time_source record
+        topics #{TOPIC_NAME}
+      ]).instance
+      messages = [
+        FakeMessage.new('1605081538,record 1', nil, 0, Time.now),
+        FakeMessage.new('not-a-time,record 2', nil, 1, Time.now),
+      ]
+      router = FakeRouter.new
+      watcher = create_topic_watcher(messages, router, tag_source: :topic, time_source: :record,
+                                     parser: input.instance_variable_get(:@parser_proc))
+      watcher.consume
+
+      assert_equal([], router.emitted)
+      parser_errors = $log.out.logs.select { |log| log.include?("parser error in #{TOPIC_NAME}/0") }
+      assert_equal(['offset=0', 'offset=1'], parser_errors.map { |log| log[/offset=\d+/] })
+      assert_equal(2, watcher.instance_variable_get(:@next_offset))
+    end
+
+    def test_consume_with_time_source_record_and_custom_parser_finding_no_time_uses_current_time_for_missing_time_key
+      input = create_driver(%[
+        @type kafka
+        brokers localhost:9092
+        format none
+        time_source record
+        topics #{TOPIC_NAME}
+      ]).instance
+      messages = [FakeMessage.new('record 1', nil, 0, Time.now)]
+      router = FakeRouter.new
+      now = Fluent::EventTime.now
+      stub(Fluent::Engine).now { now }
+      create_topic_watcher(messages, router, tag_source: :topic, time_source: :record,
+                           parser: input.instance_variable_get(:@parser_proc)).consume
+
+      assert_equal([[TOPIC_NAME, [{'message' => 'record 1'}]]], router.emitted)
+      assert_equal([[now.sec, now.nsec]], router.emitted_times.map { |t| [t.sec, t.nsec] })
     end
 
     data("time key removed by the parser" => ["", false],

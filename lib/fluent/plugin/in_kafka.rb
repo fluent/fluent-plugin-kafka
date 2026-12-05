@@ -186,6 +186,10 @@ class Fluent::KafkaInput < Fluent::Input
     else
       @custom_parser = Fluent::Plugin.new_parser(conf['format'])
       @custom_parser.configure(conf)
+      # The inputs use the time of the parser only for `time_source record`. Get nil
+      # instead of the current time when the message has no time for the parser, so
+      # that the current time does not replace a time field that cannot be used.
+      @custom_parser.estimate_current_event = false if @custom_parser.respond_to?(:estimate_current_event=)
       Proc.new { |msg, te, &time_callback|
         @custom_parser.parse(as_utf8(msg.value)) {|time, record|
           time_callback.call(time) if time_callback
