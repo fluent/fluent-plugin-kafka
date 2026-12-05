@@ -364,6 +364,88 @@ class KafkaGroupInputTest < Test::Unit::TestCase
       assert_equal([now, Fluent::EventTime.from_time(Time.utc(2020, 11, 11, 7, 58, 58))],
                    emitted.map { |_, t, _| t })
     end
+
+    data("topic tag" => false, "record tag" => true)
+    def test_time_field_without_time_format(with_record_tag)
+      conf = %[
+        brokers localhost:9092
+        consumer_group fluentd
+        format json
+        time_source record
+        #{with_record_tag ? 'tag_source record' : ''}
+        topics #{TOPIC_NAME}
+      ]
+      now = Fluent::EventTime.now
+      stub(Fluent::Engine).now { now }
+      emitted = process(conf, [{'tag' => 'app', 'message' => 'record 1', 'time' => 1605081538}.to_json,
+                               {'tag' => 'app', 'message' => 'record 2', 'time' => 1605081538.5}.to_json,
+                               {'tag' => 'app', 'message' => 'record 3'}.to_json,
+                               {'tag' => 'app', 'message' => 'record 4', 'time' => '2020-11-11 07:58:58 +0000'}.to_json,
+                               {'tag' => 'app', 'message' => 'record 5', 'time' => nil}.to_json],
+                        with_record_tag: with_record_tag)
+
+      assert_equal(['record 1', 'record 2', 'record 3'], emitted.map { |_, _, r| r['message'] })
+      assert_equal([Fluent::EventTime] * 3, emitted.map { |_, t, _| t.class })
+      assert_equal([[1605081538, 0], [1605081538, 500_000_000], [now.sec, now.nsec]],
+                   emitted.map { |_, t, _| [t.sec, t.nsec] })
+      parser_errors = @driver.logs.select { |log| log.include?("parser error in #{TOPIC_NAME}/0") }
+      assert_equal(['offset=3', 'offset=4'], parser_errors.map { |log| log[/offset=\d+/] })
+    end
+
+    data("time key removed by the parser" => ["", false],
+         "keep_time_key" => ["keep_time_key true", true])
+    def test_custom_parser_time_without_time_format(data)
+      extra_conf, keeps_time_key = data
+      conf = %[
+        brokers localhost:9092
+        consumer_group fluentd
+        format regexp
+        expression /^(?<time>\\d+) (?<message>.*)$/
+        time_type unixtime
+        #{extra_conf}
+        time_source record
+        topics #{TOPIC_NAME}
+      ]
+      emitted = process(conf, ['1605081538 record 1'])
+
+      assert_equal(['record 1'], emitted.map { |_, _, r| r['message'] })
+      assert_equal([keeps_time_key], emitted.map { |_, _, r| r.has_key?('time') })
+      assert_equal([[Fluent::EventTime, 1605081538]], emitted.map { |_, t, _| [t.class, t.sec] })
+    end
+
+    # Fluentd parsers yield the current time when they find no time in the message.
+    # It must not take the place of a time field that is not a number.
+    def test_custom_parser_finding_no_time_skips_time_field_without_time_format
+      conf = %[
+        brokers localhost:9092
+        consumer_group fluentd
+        format csv
+        keys time,message
+        time_source record
+        topics #{TOPIC_NAME}
+      ]
+      emitted = process(conf, ['1605081538,record 1', 'not-a-time,record 2'])
+
+      assert_equal([], emitted)
+      parser_errors = @driver.logs.select { |log| log.include?("parser error in #{TOPIC_NAME}/0") }
+      assert_equal(['offset=0', 'offset=1'], parser_errors.map { |log| log[/offset=\d+/] })
+    end
+
+    def test_custom_parser_finding_no_time_uses_current_time_for_missing_time_field
+      conf = %[
+        brokers localhost:9092
+        consumer_group fluentd
+        format none
+        time_source record
+        topics #{TOPIC_NAME}
+      ]
+      now = Fluent::EventTime.now
+      stub(Fluent::Engine).now { now }
+      emitted = process(conf, ['record 1'])
+
+      assert_equal([{'message' => 'record 1'}], emitted.map { |_, _, r| r })
+      assert_equal([[now.sec, now.nsec]], emitted.map { |_, t, _| [t.sec, t.nsec] })
+    end
   end
 
   class RecordTagTest < self
@@ -460,6 +542,31 @@ class KafkaGroupInputTest < Test::Unit::TestCase
       }
       assert_equal([['app.a', ['record 1']], ['app.b', ['record 3']]], router.emitted)
       assert_true d.logs.any? { |log| log.include?("Skipped records that could not be emitted") && log.include?("app.bad") }
+    end
+
+    # An empty stream would still go to the output, and a full buffer for its tag
+    # would hold back the tags after it.
+    def test_does_not_emit_tag_whose_records_are_all_skipped
+      emitted = process([FakeMessage.new({'tag' => 'bad', 'message' => 'record 1', 'time' => 'bad'}.to_json, nil, 0, Time.now, {}),
+                         FakeMessage.new({'tag' => 'ok', 'message' => 'record 2', 'time' => 2}.to_json, nil, 1, Time.now, {})],
+                        "time_source record")
+
+      assert_equal([['ok', ['record 2']]], emitted)
+      parser_errors = @driver.logs.select { |log| log.include?("parser error in #{TOPIC_NAME}/0") }
+      assert_equal(['offset=0'], parser_errors.map { |log| log[/offset=\d+/] })
+    end
+
+    # A tag is emitted at the position of its first message, also when that
+    # message is skipped, so a full buffer for a later tag does not hold it back.
+    def test_emits_tags_in_order_of_their_first_message
+      emitted = process([FakeMessage.new({'tag' => 'open', 'message' => 'record 1', 'time' => 'bad'}.to_json, nil, 0, Time.now, {}),
+                         FakeMessage.new({'tag' => 'full', 'message' => 'record 2', 'time' => '2023'}.to_json, nil, 1, Time.now, {}),
+                         FakeMessage.new({'tag' => 'open', 'message' => 'record 3', 'time' => '2024'}.to_json, nil, 2, Time.now, {})],
+                        "time_source record\ntime_format %Y")
+
+      assert_equal([['open', ['record 3']], ['full', ['record 2']]], emitted)
+      parser_errors = @driver.logs.select { |log| log.include?("parser error in #{TOPIC_NAME}/0") }
+      assert_equal(['offset=0'], parser_errors.map { |log| log[/offset=\d+/] })
     end
 
     # An output may change the tag in place, as HandleTagNameMixin#filter_record does.
