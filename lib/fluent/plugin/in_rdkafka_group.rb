@@ -44,6 +44,8 @@ class Fluent::Plugin::RdKafkaGroupInput < Fluent::Plugin::Input
 
   config_param :retry_emit_limit, :integer, :default => nil,
                :desc => "How long to stop event consuming when BufferQueueLimitError happens. Wait retry_emit_limit x 1s. The default is waiting until BufferQueueLimitError is resolved"
+  config_param :emit_one_by_one_on_unrecoverable_error, :bool, :default => false,
+               :desc => "Emit the records of an event stream that fails with an unrecoverable error one by one, and skip only the records that fail. Outputs may get some records twice"
   config_param :retry_wait_seconds, :integer, :default => 30
   config_param :disable_retry_limit, :bool, :default => false,
                :desc => "If set true, it disables retry_limit and make Fluentd retry indefinitely (default: false)"
@@ -271,8 +273,7 @@ class Fluent::Plugin::RdKafkaGroupInput < Fluent::Plugin::Input
       begin
         each_batch { |batch|
           log.debug "A new batch for topic #{batch.topic} with #{batch.messages.size} messages"
-          event_streams = {}
-          event_messages = {}
+          events = {}
           topic_tag = batch.topic
           topic_tag = @add_prefix + "." + topic_tag if @add_prefix
           topic_tag = topic_tag + "." + @add_suffix if @add_suffix
@@ -315,26 +316,16 @@ class Fluent::Plugin::RdKafkaGroupInput < Fluent::Plugin::Input
               else
                 log.fatal "BUG: invalid time_source: #{@time_source}"
               end
-              if @kafka_message_key
-                record[@kafka_message_key] = as_utf8(msg.key)
-              end
-              if @add_headers
-                msg.headers.each_pair { |k, v|
-                  # rdkafka returns the values of a repeated header as an Array.
-                  record[as_utf8(k)] = v.is_a?(Array) ? v.map { |e| as_utf8(e) } : as_utf8(v)
-                }
-              end
-              event_streams[tag] ||= Fluent::MultiEventStream.new
-              event_streams[tag].add(record_time, record)
-              (event_messages[tag] ||= []) << msg
+              add_message_fields(record, msg)
+              (events[tag] ||= []) << [record_time, record, msg]
             rescue => e
               log.warn "parser error in #{msg.topic}/#{msg.partition}", :error => e.to_s, :value => msg.payload, :offset => msg.offset
               log.debug_backtrace
             end
           }
 
-          event_streams.each { |tag, es|
-            emit_events(tag, es, event_messages[tag])
+          events.each { |tag, tag_events|
+            emit_events(tag, tag_events, batch.topic)
           }
         }
       rescue ForShutdown
@@ -349,8 +340,23 @@ class Fluent::Plugin::RdKafkaGroupInput < Fluent::Plugin::Input
     log.error_backtrace
   end
 
-  # messages has the Kafka message of each event in es, in the same order.
-  def emit_events(tag, es, messages)
+  def add_message_fields(record, msg)
+    if @kafka_message_key
+      record[@kafka_message_key] = as_utf8(msg.key)
+    end
+    if @add_headers
+      msg.headers.each_pair { |k, v|
+        # rdkafka returns the values of a repeated header as an Array.
+        record[as_utf8(k)] = v.is_a?(Array) ? v.map { |e| as_utf8(e) } : as_utf8(v)
+      }
+    end
+    record
+  end
+
+  # events has [time, record, msg] for each event, where msg is the Kafka message that the event was built from.
+  def emit_events(tag, events, source)
+    es = Fluent::MultiEventStream.new
+    events.each { |time, record, _msg| es.add(time, record) }
     retries = 0
     begin
       # Hash keys are frozen copies. Some v0.12 style outputs change the tag in place.
@@ -377,16 +383,25 @@ class Fluent::Plugin::RdKafkaGroupInput < Fluent::Plugin::Input
       # The offsets are already stored and committed on close, so these records are not fetched again either.
       # Skipping saves closing the consumer and waiting retry_wait_seconds before the next poll.
       # Other errors, such as an output that is down, may go away. Let them restart the consumer for them.
-      if messages.size > 1
+      if !@emit_one_by_one_on_unrecoverable_error
+        log.warn "Skipped records that could not be emitted from #{source}", :tag => tag, :error => e
+      elsif events.size > 1
         # One record is enough to fail the whole stream. Emit the records one by one to skip only the ones that fail.
-        # A non-buffered output that wrote some of the records before it failed writes them again.
-        es.each_with_index { |(time, record), i|
-          emit_events(tag, Fluent::OneEventStream.new(time, record), [messages[i]])
+        # Outputs that wrote some of the records before the error, such as a store of out_copy, get them again.
+        events.each { |time, _record, msg|
+          emit_events(tag, [[time, rebuild_record(msg), msg]], source)
         }
       else
-        msg = messages.first
+        # A batch can hold the messages of several partitions, so name the partition of the record.
+        _time, _record, msg = events.first
         log.warn "Skipped a record that could not be emitted from #{msg.topic}/#{msg.partition}", :tag => tag, :offset => msg.offset, :error => e
       end
     end
+  end
+
+  # Filters and outputs may change a record in place, even when the emit fails.
+  # So build the record again from its Kafka message, as run does.
+  def rebuild_record(msg)
+    add_message_fields(@parser_proc.call(msg), msg)
   end
 end

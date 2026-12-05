@@ -8,6 +8,7 @@ require 'json'
 class KafkaInputTest < Test::Unit::TestCase
   include Fluent::Test::Helpers
   include RubyKafkaSSLParamsTestHelper
+  include EmitOneByOneTestHelper
 
   def setup
     Fluent::Test.setup
@@ -162,7 +163,7 @@ class KafkaInputTest < Test::Unit::TestCase
       router
     end
 
-    def create_topic_watcher(messages, router, tag_source: :record, add_prefix: nil, add_suffix: nil, time_source: :now, time_parser: nil, parser: nil, kafka_message_key: nil)
+    def create_topic_watcher(messages, router, tag_source: :record, add_prefix: nil, add_suffix: nil, time_source: :now, time_parser: nil, parser: nil, kafka_message_key: nil, emit_one_by_one_on_unrecoverable_error: false)
       kafka = Object.new
       kafka.define_singleton_method(:fetch_messages) { |**args| messages }
       parser ||= Proc.new { |msg, te| JSON.parse(msg.value) }
@@ -181,7 +182,8 @@ class KafkaInputTest < Test::Unit::TestCase
         'time',
         time_parser,
         tag_source,
-        'tag')
+        'tag',
+        emit_one_by_one_on_unrecoverable_error)
     end
 
     def tagged_message(tag, message, offset)
@@ -346,14 +348,27 @@ class KafkaInputTest < Test::Unit::TestCase
       assert_equal(3, watcher.instance_variable_get(:@next_offset))
     end
 
+    data("buffer is full" => Fluent::Plugin::Buffer::BufferOverflowError,
+         "Kafka::ConnectionError" => Kafka::ConnectionError,
+         "Errno::ENOSPC" => Errno::ENOSPC,
+         "RuntimeError" => RuntimeError)
+    def test_consume_keeps_offset_for_errors_that_may_go_away(error)
+      output = FakeOutput.new(fail_tag: 'app.bad', error: error)
+      router = create_event_router('**', output)
+      watcher = create_topic_watcher(failing_output_messages, router)
+
+      assert_raise(error) { watcher.consume }
+      assert_equal(0, watcher.instance_variable_get(:@next_offset))
+    end
+
     data("tag_source topic" => [:topic, TOPIC_NAME],
          "tag_source record" => [:record, 'app'])
-    def test_consume_skips_only_records_that_fail_to_emit(data)
+    def test_consume_emits_records_one_by_one_to_skip_only_records_that_fail_to_emit(data)
       tag_source, tag = data
       output = FakeOutput.new(fail_message: 'bad', error: TypeError)
       router = create_event_router('**', output)
       messages = ['record 1', 'bad', 'record 3', 'bad', 'record 5'].each_with_index.map { |message, i| tagged_message('app', message, i) }
-      watcher = create_topic_watcher(messages, router, tag_source: tag_source)
+      watcher = create_topic_watcher(messages, router, tag_source: tag_source, emit_one_by_one_on_unrecoverable_error: true)
       watcher.consume
 
       assert_equal([[tag, ['record 1']], [tag, ['record 3']], [tag, ['record 5']]], output.emitted)
@@ -368,23 +383,39 @@ class KafkaInputTest < Test::Unit::TestCase
       }
       router = create_event_router('**', output)
       messages = ['record 1', 'bad', 'record 3'].each_with_index.map { |message, i| tagged_message('app', message, i) }
-      watcher = create_topic_watcher(messages, router, tag_source: :topic)
+      watcher = create_topic_watcher(messages, router, tag_source: :topic, emit_one_by_one_on_unrecoverable_error: true)
 
       assert_raise(Errno::ENOSPC) { watcher.consume }
       assert_equal(0, watcher.instance_variable_get(:@next_offset))
     end
 
-    data("buffer is full" => Fluent::Plugin::Buffer::BufferOverflowError,
-         "Kafka::ConnectionError" => Kafka::ConnectionError,
-         "Errno::ENOSPC" => Errno::ENOSPC,
-         "RuntimeError" => RuntimeError)
-    def test_consume_keeps_offset_for_errors_that_may_go_away(error)
-      output = FakeOutput.new(fail_tag: 'app.bad', error: error)
-      router = create_event_router('**', output)
-      watcher = create_topic_watcher(failing_output_messages, router)
+    data("by default" => [false, [['record 1', 'bad', 'record 3'], []], [], 1],
+         "emit_one_by_one_on_unrecoverable_error" => [true, [['record 1', 'bad', 'record 3', 'record 1', 'bad', 'record 3'], ['record 1', 'record 3']], ['offset=1'], 0])
+    def test_consume_with_copy_whose_second_store_fails(data)
+      emit_one_by_one, expected_written, expected_record_warnings, expected_stream_warnings = data
+      router, stores = create_copy_router
+      messages = ['record 1', 'bad', 'record 3'].each_with_index.map { |message, i| tagged_message('app', message, i) }
+      watcher = create_topic_watcher(messages, router, tag_source: :topic, emit_one_by_one_on_unrecoverable_error: emit_one_by_one)
+      watcher.consume
 
-      assert_raise(error) { watcher.consume }
-      assert_equal(0, watcher.instance_variable_get(:@next_offset))
+      assert_equal(expected_written, stores.map(&:written))
+      record_warnings = $log.out.logs.select { |log| log.include?("Skipped a record that could not be emitted in #{TOPIC_NAME}/0") }
+      assert_equal(expected_record_warnings, record_warnings.map { |log| log[/offset=\d+/] })
+      assert_equal(expected_stream_warnings, $log.out.logs.count { |log| log.include?("Skipped records that could not be emitted in #{TOPIC_NAME}/0") })
+      assert_equal(3, watcher.instance_variable_get(:@next_offset))
+    end
+
+    def test_consume_emits_records_built_again_from_messages_one_by_one
+      output = RecordOutput.new
+      router = create_parser_filter_router(output)
+      messages = parser_filter_payloads.each_with_index.map { |payload, i| FakeMessage.new(payload, nil, i, Time.now) }
+      watcher = create_topic_watcher(messages, router, tag_source: :topic, time_source: :record, emit_one_by_one_on_unrecoverable_error: true)
+      watcher.consume
+
+      assert_equal(parsed_records_without_the_3rd, output.written)
+      warnings = $log.out.logs.select { |log| log.include?("Skipped a record that could not be emitted in #{TOPIC_NAME}/0") }
+      assert_equal(['offset=2'], warnings.map { |log| log[/offset=\d+/] })
+      assert_equal(5, watcher.instance_variable_get(:@next_offset))
     end
 
     def test_consume_advances_offset_when_every_message_is_skipped
