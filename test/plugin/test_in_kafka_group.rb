@@ -556,6 +556,19 @@ class KafkaGroupInputTest < Test::Unit::TestCase
       assert_equal(['offset=0'], parser_errors.map { |log| log[/offset=\d+/] })
     end
 
+    # A tag is emitted at the position of its first message, also when that
+    # message is skipped, so a full buffer for a later tag does not hold it back.
+    def test_emits_tags_in_order_of_their_first_message
+      emitted = process([FakeMessage.new({'tag' => 'open', 'message' => 'record 1', 'time' => 'bad'}.to_json, nil, 0, Time.now, {}),
+                         FakeMessage.new({'tag' => 'full', 'message' => 'record 2', 'time' => '2023'}.to_json, nil, 1, Time.now, {}),
+                         FakeMessage.new({'tag' => 'open', 'message' => 'record 3', 'time' => '2024'}.to_json, nil, 2, Time.now, {})],
+                        "time_source record\ntime_format %Y")
+
+      assert_equal([['open', ['record 3']], ['full', ['record 2']]], emitted)
+      parser_errors = @driver.logs.select { |log| log.include?("parser error in #{TOPIC_NAME}/0") }
+      assert_equal(['offset=0'], parser_errors.map { |log| log[/offset=\d+/] })
+    end
+
     # An output may change the tag in place, as HandleTagNameMixin#filter_record does.
     def test_emits_tag_that_can_be_changed_in_place
       d = create_driver(%[

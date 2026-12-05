@@ -285,6 +285,7 @@ class Fluent::KafkaGroupInput < Fluent::Input
         end
         tag = @add_prefix + "." + tag if @add_prefix
         tag = tag + "." + @add_suffix if @add_suffix
+        es[tag] ||= Fluent::MultiEventStream.new
         case @time_source
         when :kafka
           record_time = Fluent::EventTime.from_time(msg.create_time)
@@ -303,8 +304,6 @@ class Fluent::KafkaGroupInput < Fluent::Input
             record[as_utf8(k)] = as_utf8(v)
           }
         end
-        # Create the stream only now, so that a tag whose records are all skipped is not emitted
-        es[tag] ||= Fluent::MultiEventStream.new
         es[tag].add(record_time, record)
       rescue => e
         log.warn "parser error in #{batch.topic}/#{batch.partition}", :error => e.to_s, :value => msg.value, :offset => msg.offset
@@ -314,6 +313,9 @@ class Fluent::KafkaGroupInput < Fluent::Input
 
     unless es.empty?
       es.each { |tag,es|
+        # The stream of a tag is created at its first message, so it is empty when all
+        # records of the tag were skipped. Emitting it could hold back the other tags.
+        next if es.empty?
         emit_events(tag, es, "#{batch.topic}/#{batch.partition}")
       }
     end
