@@ -169,6 +169,10 @@ class Fluent::Plugin::RdKafkaGroupInput < Fluent::Plugin::Input
       Proc.new { |msg| {@message_key => as_utf8(msg.payload)} }
     else
       @custom_parser = parser_create(usage: 'in-rdkafka-plugin', conf: parser_conf)
+      # The inputs use the time of the parser only for `time_source record`. Get nil
+      # instead of the current time when the message has no time for the parser, so
+      # that the current time does not replace a time field that cannot be used.
+      @custom_parser.estimate_current_event = false if @custom_parser.respond_to?(:estimate_current_event=)
       Proc.new { |msg, &time_callback|
         @custom_parser.parse(as_utf8(msg.payload)) {|time, record|
           time_callback.call(time) if time_callback
