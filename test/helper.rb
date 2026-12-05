@@ -30,6 +30,9 @@ require 'fluent/plugin/in_kafka'
 require 'fluent/plugin/in_kafka_group'
 
 require "fluent/test/driver/output"
+require "fluent/test/driver/filter"
+require 'fluent/plugin/out_copy'
+require 'fluent/plugin/filter_parser'
 
 class Test::Unit::TestCase
 end
@@ -111,5 +114,89 @@ module RubyKafkaSSLParamsTestHelper
   end
 
   class KafkaNewCalled < StandardError
+  end
+end
+
+# Real Fluentd routers for the tests of emit_one_by_one_on_unrecoverable_error in the input plugins
+module EmitOneByOneTestHelper
+  # Like an output that cannot format a record, fails on a stream with the record fail_message
+  class StoreOutput < Fluent::Plugin::Output
+    Fluent::Plugin.register_output('kafka_input_test_store', self)
+
+    config_param :fail_message, :string, default: nil
+
+    attr_reader :written
+
+    def initialize
+      super
+      @written = []
+    end
+
+    def process(tag, es)
+      records = []
+      es.each { |_time, record| records << record['message'] }
+      raise TypeError, "cannot format" if @fail_message && records.include?(@fail_message)
+      @written.concat(records)
+    end
+  end
+
+  # Returns a router to out_copy and its two stores. The second store fails on a stream with the record "bad".
+  def create_copy_router
+    copy = Fluent::Plugin::CopyOutput.new
+    copy.configure(config_element('ROOT', '', {}, [
+      config_element('store', '', {'@type' => 'kafka_input_test_store'}),
+      config_element('store', '', {'@type' => 'kafka_input_test_store', 'fail_message' => 'bad'}),
+    ]))
+    router = Fluent::EventRouter.new(copy, Fluent::Engine.root_agent)
+    router.add_rule('**', copy)
+    [router, copy.outputs]
+  end
+
+  # Like out_file, cannot write a record without time
+  class RecordOutput
+    attr_reader :written
+
+    def initialize
+      @written = []
+    end
+
+    def emit_events(tag, es)
+      records = []
+      es.each { |time, record|
+        raise TypeError, "can't convert nil into an exact number" if time.nil?
+        records << record
+      }
+      @written.concat(records)
+    end
+  end
+
+  # Returns a router to output through filter_parser, which removes the field "log" from the records in place
+  def create_parser_filter_router(output)
+    filter = Fluent::Test::Driver::Filter.new(Fluent::Plugin::ParserFilter).configure(%[
+      key_name log
+      reserve_data true
+      reserve_time true
+      remove_key_name_field true
+      <parse>
+        @type json
+      </parse>
+    ]).instance
+    router = Fluent::EventRouter.new(output, Fluent::Engine.root_agent)
+    router.add_rule('**', filter)
+    router.add_rule('**', output)
+    router
+  end
+
+  # JSON payloads for time_source record. The 3rd one has no time, so RecordOutput cannot write it.
+  def parser_filter_payloads
+    (1..5).map { |i|
+      record = {'id' => i, 'log' => {'msg' => "hello #{i}"}.to_json}
+      record['time'] = 1700000000 + i unless i == 3
+      record.to_json
+    }
+  end
+
+  def parsed_records_without_the_3rd
+    [1, 2, 4, 5].map { |i| {'id' => i, 'time' => 1700000000 + i, 'msg' => "hello #{i}"} }
   end
 end
