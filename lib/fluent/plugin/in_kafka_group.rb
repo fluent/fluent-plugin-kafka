@@ -287,6 +287,7 @@ class Fluent::KafkaGroupInput < Fluent::Input
         end
         tag = @add_prefix + "." + tag if @add_prefix
         tag = tag + "." + @add_suffix if @add_suffix
+        events[tag] ||= []
         case @time_source
         when :kafka
           record_time = Fluent::EventTime.from_time(msg.create_time)
@@ -298,7 +299,7 @@ class Fluent::KafkaGroupInput < Fluent::Input
           log.fatal "BUG: invalid time_source: #{@time_source}"
         end
         add_message_fields(record, msg)
-        (events[tag] ||= []) << [record_time, record, msg]
+        events[tag] << [record_time, record, msg]
       rescue => e
         log.warn "parser error in #{batch.topic}/#{batch.partition}", :error => e.to_s, :value => msg.value, :offset => msg.offset
         log.debug_backtrace
@@ -307,6 +308,9 @@ class Fluent::KafkaGroupInput < Fluent::Input
 
     unless events.empty?
       events.each { |tag, tag_events|
+        # The list of a tag is created at its first message, so it stays empty when all
+        # records of the tag were skipped. Emitting an empty stream could hold back the other tags.
+        next if tag_events.empty?
         emit_events(tag, tag_events, "#{batch.topic}/#{batch.partition}")
       }
     end
