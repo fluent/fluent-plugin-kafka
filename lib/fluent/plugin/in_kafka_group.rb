@@ -82,6 +82,7 @@ class Fluent::KafkaGroupInput < Fluent::Input
   include Fluent::KafkaPluginUtil::SaslSettings
   include Fluent::KafkaPluginUtil::AwsIamSettings
   include Fluent::KafkaPluginUtil::MessageEncoding
+  include Fluent::KafkaPluginUtil::RecordTime
 
   class ForShutdown < StandardError
   end
@@ -161,10 +162,6 @@ class Fluent::KafkaGroupInput < Fluent::Input
         @time_parser = Fluent::TextParser::TimeParser.new(@time_format)
       end
     end
-
-    if @time_source == :record && defined?(Fluent::NumericTimeParser)
-      @float_numeric_parse = Fluent::NumericTimeParser.new(:float)
-    end
   end
 
   def setup_parser(conf)
@@ -189,6 +186,10 @@ class Fluent::KafkaGroupInput < Fluent::Input
     else
       @custom_parser = Fluent::Plugin.new_parser(conf['format'])
       @custom_parser.configure(conf)
+      # The inputs use the time of the parser only for `time_source record`. Get nil
+      # instead of the current time when the message has no time for the parser, so
+      # that the current time does not replace a time field that cannot be used.
+      @custom_parser.estimate_current_event = false if @custom_parser.respond_to?(:estimate_current_event=)
       Proc.new { |msg, &time_callback|
         @custom_parser.parse(as_utf8(msg.value)) {|time, record|
           time_callback.call(time) if time_callback
@@ -286,29 +287,19 @@ class Fluent::KafkaGroupInput < Fluent::Input
         end
         tag = @add_prefix + "." + tag if @add_prefix
         tag = tag + "." + @add_suffix if @add_suffix
+        events[tag] ||= []
         case @time_source
         when :kafka
           record_time = Fluent::EventTime.from_time(msg.create_time)
         when :now
           record_time = Fluent::Engine.now
         when :record
-          if parsed_time && !record.has_key?(@record_time_key)
-            record_time = parsed_time
-          elsif @time_format
-            if record.has_key?(@record_time_key)
-              record_time = @time_parser.parse(record[@record_time_key].to_s)
-            else
-              # Same as Fluentd parsers: use the current time if the time field is missing
-              record_time = Fluent::Engine.now
-            end
-          else
-            record_time = record[@record_time_key]
-          end
+          record_time = time_from_record(record, parsed_time)
         else
           log.fatal "BUG: invalid time_source: #{@time_source}"
         end
         add_message_fields(record, msg)
-        (events[tag] ||= []) << [record_time, record, msg]
+        events[tag] << [record_time, record, msg]
       rescue => e
         log.warn "parser error in #{batch.topic}/#{batch.partition}", :error => e.to_s, :value => msg.value, :offset => msg.offset
         log.debug_backtrace
@@ -317,6 +308,9 @@ class Fluent::KafkaGroupInput < Fluent::Input
 
     unless events.empty?
       events.each { |tag, tag_events|
+        # The list of a tag is created at its first message, so it stays empty when all
+        # records of the tag were skipped. Emitting an empty stream could hold back the other tags.
+        next if tag_events.empty?
         emit_events(tag, tag_events, "#{batch.topic}/#{batch.partition}")
       }
     end
@@ -338,20 +332,7 @@ class Fluent::KafkaGroupInput < Fluent::Input
         when :now
           record_time = Fluent::Engine.now
         when :record
-          record_time = record[@record_time_key]
-
-          if parsed_time && !record.has_key?(@record_time_key)
-            record_time = parsed_time
-          elsif @time_format
-            if record.has_key?(@record_time_key)
-              record_time = @time_parser.parse(record_time.to_s)
-            else
-              # Same as Fluentd parsers: use the current time if the time field is missing
-              record_time = Fluent::Engine.now
-            end
-          elsif record_time.is_a?(Float) && @float_numeric_parse
-            record_time = @float_numeric_parse.parse(record_time)
-          end
+          record_time = time_from_record(record, parsed_time)
         else
           log.fatal "BUG: invalid time_source: #{@time_source}"
         end

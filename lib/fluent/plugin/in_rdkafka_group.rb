@@ -68,6 +68,7 @@ class Fluent::Plugin::RdKafkaGroupInput < Fluent::Plugin::Input
   include Fluent::KafkaPluginUtil::SaslSettings
   include Fluent::KafkaPluginUtil::RdkafkaSecuritySettings
   include Fluent::KafkaPluginUtil::MessageEncoding
+  include Fluent::KafkaPluginUtil::RecordTime
 
   class ForShutdown < StandardError
   end
@@ -168,6 +169,10 @@ class Fluent::Plugin::RdKafkaGroupInput < Fluent::Plugin::Input
       Proc.new { |msg| {@message_key => as_utf8(msg.payload)} }
     else
       @custom_parser = parser_create(usage: 'in-rdkafka-plugin', conf: parser_conf)
+      # The inputs use the time of the parser only for `time_source record`. Get nil
+      # instead of the current time when the message has no time for the parser, so
+      # that the current time does not replace a time field that cannot be used.
+      @custom_parser.estimate_current_event = false if @custom_parser.respond_to?(:estimate_current_event=)
       Proc.new { |msg, &time_callback|
         @custom_parser.parse(as_utf8(msg.payload)) {|time, record|
           time_callback.call(time) if time_callback
@@ -301,18 +306,7 @@ class Fluent::Plugin::RdKafkaGroupInput < Fluent::Plugin::Input
               when :now
                 record_time = Fluent::Engine.now
               when :record
-                if parsed_time && !record.has_key?(@record_time_key)
-                  record_time = parsed_time
-                elsif @time_format
-                  if record.has_key?(@record_time_key)
-                    record_time = @time_parser.parse(record[@record_time_key].to_s)
-                  else
-                    # Same as Fluentd parsers: use the current time if the time field is missing
-                    record_time = Fluent::Engine.now
-                  end
-                else
-                  record_time = record[@record_time_key]
-                end
+                record_time = time_from_record(record, parsed_time)
               else
                 log.fatal "BUG: invalid time_source: #{@time_source}"
               end

@@ -158,6 +158,8 @@ Consume events by kafka consumer group features..
 
 See also [ruby-kafka README](https://github.com/zendesk/ruby-kafka#consuming-messages-from-kafka) for more detailed documentation about ruby-kafka options.
 
+With `time_source record` (or the deprecated `use_record_time true`), the event time is read from the `record_time_key` field, `time` by default. With `time_format`, the field is parsed with it. Without `time_format`, the field must be a number of seconds since the epoch, such as `1700000000` or `1700000000.5`. A record without the field gets the current time. A record whose field cannot be used, such as a string without `time_format` or `null`, is skipped with a warning. If a Fluentd parser set by `format`, such as `regexp`, parses the time from the message, that time is used for a record without the field, and for a field that is not a number when `time_format` is not set, such as the text that `keep_time_key true` keeps.
+
 `utc` and `timezone` control record time parsing when `time_source record` (or the deprecated `use_record_time true`) and `time_format` are set. `timezone` takes precedence over `utc`. A time zone parsed with `%z` or `%Z` takes precedence over both. A literal `Z` in `time_format` is not a time zone directive.
 
 `topics` supports regex pattern since v0.13.1. If you want to use regex pattern, use `/pattern/` like `/foo.*/`.
@@ -209,6 +211,8 @@ With the introduction of the rdkafka-ruby based input plugin we hope to support 
 See also [rdkafka-ruby](https://github.com/appsignal/rdkafka-ruby) and [librdkafka](https://github.com/edenhill/librdkafka/blob/master/CONFIGURATION.md) for more detailed documentation about Kafka consumer options.
 
 Unlike `kafka_group`, this plugin has no `text` format. Use `format none` to put each message into the `message_key` field as a string.
+
+With `time_source record` (or the deprecated `use_record_time true`), the event time is read from the `record_time_key` field, `time` by default. With `time_format`, the field is parsed with it. Without `time_format`, the field must be a number of seconds since the epoch, such as `1700000000` or `1700000000.5`. A record without the field gets the current time. A record whose field cannot be used, such as a string without `time_format` or `null`, is skipped with a warning. If a Fluentd parser set by `format` or `<parse>`, such as `regexp`, parses the time from the message, that time is used for a record without the field, and for a field that is not a number when `time_format` is not set, such as the text that `keep_time_key true` keeps.
 
 `utc` and `timezone` control record time parsing when `time_source record` (or the deprecated `use_record_time true`) and `time_format` are set. `timezone` takes precedence over `utc`. A time zone parsed with `%z` or `%Z` takes precedence over both. A literal `Z` in `time_format` is not a time zone directive.
 
