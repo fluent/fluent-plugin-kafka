@@ -54,6 +54,8 @@ class Fluent::KafkaInput < Fluent::Input
                :desc => "Time zone used to parse 'time' field when time_format has no time zone."
   config_param :kafka_message_key, :string, :default => nil,
                :desc => "Set kafka's message key to this field"
+  config_param :emit_one_by_one_on_unrecoverable_error, :bool, :default => false,
+               :desc => "Emit the records of an event stream that fails with an unrecoverable error one by one, and skip only the records that fail. Outputs may get some records twice"
 
   # Kafka#fetch_messages options
   config_param :max_bytes, :integer, :default => nil,
@@ -243,6 +245,7 @@ class Fluent::KafkaInput < Fluent::Input
         @time_parser,
         @tag_source,
         @record_tag_key,
+        @emit_one_by_one_on_unrecoverable_error,
         opt)
     }
     @topic_watchers.each {|tw|
@@ -269,7 +272,7 @@ class Fluent::KafkaInput < Fluent::Input
   class TopicWatcher < Coolio::TimerWatcher
     include Fluent::KafkaPluginUtil::MessageEncoding
 
-    def initialize(topic_entry, kafka, interval, parser, add_prefix, add_suffix, offset_manager, router, kafka_message_key, time_source, record_time_key, time_parser, tag_source, record_tag_key, options={})
+    def initialize(topic_entry, kafka, interval, parser, add_prefix, add_suffix, offset_manager, router, kafka_message_key, time_source, record_time_key, time_parser, tag_source, record_tag_key, emit_one_by_one_on_unrecoverable_error, options={})
       @topic_entry = topic_entry
       @kafka = kafka
       @callback = method(:consume)
@@ -285,6 +288,7 @@ class Fluent::KafkaInput < Fluent::Input
       @time_parser = time_parser
       @tag_source = tag_source
       @record_tag_key = record_tag_key
+      @emit_one_by_one_on_unrecoverable_error = emit_one_by_one_on_unrecoverable_error
 
       @next_offset = @topic_entry.offset
       if @topic_entry.offset == -1 && offset_manager
@@ -313,7 +317,7 @@ class Fluent::KafkaInput < Fluent::Input
 
       return if messages.size.zero?
 
-      event_streams = {}
+      events = {}
       topic_tag = @topic_entry.topic
       topic_tag = @add_prefix + "." + topic_tag if @add_prefix
       topic_tag = topic_tag + "." + @add_suffix if @add_suffix
@@ -356,11 +360,8 @@ class Fluent::KafkaInput < Fluent::Input
           else
             $log.fatal "BUG: invalid time_source: #{@time_source}"
           end
-          if @kafka_message_key
-            record[@kafka_message_key] = as_utf8(msg.key)
-          end
-          event_streams[tag] ||= Fluent::MultiEventStream.new
-          event_streams[tag].add(record_time, record)
+          add_message_fields(record, msg)
+          (events[tag] ||= []) << [record_time, record, msg]
         rescue => e
           $log.warn "parser error in #{@topic_entry.topic}/#{@topic_entry.partition}", :error => e.to_s, :value => msg.value, :offset => msg.offset
           $log.debug_backtrace
@@ -368,24 +369,55 @@ class Fluent::KafkaInput < Fluent::Input
       }
       offset = messages.last.offset + 1
 
-      event_streams.each { |tag, es|
-        begin
-          # Hash keys are frozen copies, and an output may change the tag in place
-          @router.emit_stream(tag.dup, es)
-        rescue BufferChunkOverflowError => e
-          $log.warn "Skipped records larger than the buffer chunk limit size in #{@topic_entry.topic}/#{@topic_entry.partition}", :tag => tag, :error => e.to_s
-        rescue *Fluent::KafkaPluginUtil::EmitErrors::UNRECOVERABLE_ERRORS => e
-          # Fetching these records again would fail in the same way and block the partition,
-          # for example when the output cannot format a record or the tag has invalid encoding.
-          # Other errors, such as a full buffer or an output that is down, may go away. Keep the offset for them.
-          $log.warn "Skipped records that could not be emitted in #{@topic_entry.topic}/#{@topic_entry.partition}", :tag => tag, :error => e
-        end
+      events.each { |tag, tag_events|
+        emit_events(tag, tag_events)
       }
 
       if @offset_manager
         @offset_manager.save_offset(offset)
       end
       @next_offset = offset
+    end
+
+    private
+
+    def add_message_fields(record, msg)
+      if @kafka_message_key
+        record[@kafka_message_key] = as_utf8(msg.key)
+      end
+      record
+    end
+
+    # events has [time, record, msg] for each event, where msg is the Kafka message that the event was built from.
+    def emit_events(tag, events)
+      es = Fluent::MultiEventStream.new
+      events.each { |time, record, _msg| es.add(time, record) }
+      # Hash keys are frozen copies, and an output may change the tag in place
+      @router.emit_stream(tag.dup, es)
+    rescue BufferChunkOverflowError => e
+      $log.warn "Skipped records larger than the buffer chunk limit size in #{@topic_entry.topic}/#{@topic_entry.partition}", :tag => tag, :error => e.to_s
+    rescue *Fluent::KafkaPluginUtil::EmitErrors::UNRECOVERABLE_ERRORS => e
+      # Fetching these records again would fail in the same way and block the partition,
+      # for example when the output cannot format a record or the tag has invalid encoding.
+      # Other errors, such as a full buffer or an output that is down, may go away. Keep the offset for them.
+      if !@emit_one_by_one_on_unrecoverable_error
+        $log.warn "Skipped records that could not be emitted in #{@topic_entry.topic}/#{@topic_entry.partition}", :tag => tag, :error => e
+      elsif events.size > 1
+        # One record is enough to fail the whole stream. Emit the records one by one to skip only the ones that fail.
+        # Outputs that wrote some of the records before the error, such as a store of out_copy, get them again.
+        events.each { |time, _record, msg|
+          emit_events(tag, [[time, rebuild_record(msg), msg]])
+        }
+      else
+        _time, _record, msg = events.first
+        $log.warn "Skipped a record that could not be emitted in #{@topic_entry.topic}/#{@topic_entry.partition}", :tag => tag, :offset => msg.offset, :error => e
+      end
+    end
+
+    # Filters and outputs may change a record in place, even when the emit fails.
+    # So build the record again from its Kafka message, as consume does.
+    def rebuild_record(msg)
+      add_message_fields(@parser.call(msg, @topic_entry), msg)
     end
   end
 

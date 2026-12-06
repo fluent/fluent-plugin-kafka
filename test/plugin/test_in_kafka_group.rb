@@ -7,6 +7,7 @@ require 'tmpdir'
 class KafkaGroupInputTest < Test::Unit::TestCase
   include Fluent::Test::Helpers
   include RubyKafkaSSLParamsTestHelper
+  include EmitOneByOneTestHelper
 
   def setup
     Fluent::Test.setup
@@ -97,7 +98,7 @@ class KafkaGroupInputTest < Test::Unit::TestCase
       {'time' => '2020-11-11T07:58:58.7291622Z'}.to_json, nil, 0, Time.now, {})
     batch = Struct.new(:topic, :partition, :messages).new(TOPIC_NAME, 0, [message])
     emitted = nil
-    stub(d.instance).emit_events { |tag, es| emitted = es }
+    stub(d.instance).emit_events { |tag, events| emitted = events }
 
     with_timezone("JST-9") do
       d.instance.process_batch(batch)
@@ -121,7 +122,7 @@ class KafkaGroupInputTest < Test::Unit::TestCase
         #{conf}
       ])
       emitted = []
-      stub(d.instance).emit_events { |tag, es| es.each { |_time, record| emitted << [tag, record] } }
+      stub(d.instance).emit_events { |tag, events| events.each { |_time, record, _msg| emitted << [tag, record] } }
       batch = FakeBatch.new(TOPIC_NAME, 0, messages)
       if with_record_tag
         d.instance.process_batch_with_record_tag(batch)
@@ -157,15 +158,24 @@ class KafkaGroupInputTest < Test::Unit::TestCase
     end
   end
 
+  FakeMessage = Struct.new(:value, :key, :offset, :create_time, :headers)
+  FakeBatch = Struct.new(:topic, :partition, :messages)
+
+  # The events that process_batch passes to emit_events for these messages with format text, from offset 10
+  def text_events(messages)
+    messages.each_with_index.map { |message, i|
+      [event_time, {'message' => message}, FakeMessage.new(message, nil, 10 + i, Time.now, {})]
+    }
+  end
+
   def test_emit_events_with_buffer_chunk_overflow
     d = create_driver
-    es = Fluent::MultiEventStream.new
     router = Object.new
-    mock(router).emit_stream("test", es).once { raise Fluent::Plugin::Buffer::BufferChunkOverflowError, "too large" }
+    mock(router).emit_stream("test", is_a(Fluent::MultiEventStream)).once { raise Fluent::Plugin::Buffer::BufferChunkOverflowError, "too large" }
     stub(d.instance).router { router }
 
     assert_nothing_raised do
-      d.instance.emit_events("test", es, "topic/0")
+      d.instance.emit_events("test", text_events(['record 1']), "topic/0")
     end
     assert_true d.logs.any? { |log| log.include?("Skipped records larger than the buffer chunk limit size") && log.include?("too large") }
   end
@@ -176,15 +186,15 @@ class KafkaGroupInputTest < Test::Unit::TestCase
        "TypeError" => TypeError)
   def test_emit_events_skips_records_that_fail_to_emit(error)
     d = create_driver
-    es = Fluent::MultiEventStream.new
     router = Object.new
-    mock(router).emit_stream("test", es).once { raise error, "cannot format" }
+    mock(router).emit_stream("test", is_a(Fluent::MultiEventStream)).once { raise error, "cannot format" }
     stub(d.instance).router { router }
 
     assert_nothing_raised do
-      d.instance.emit_events("test", es, "topic/0")
+      d.instance.emit_events("test", text_events(['record 1', 'bad']), "topic/0")
     end
     assert_true d.logs.any? { |log| log.include?("Skipped records that could not be emitted from topic/0") && log.include?("cannot format") }
+    assert_false d.logs.any? { |log| log.include?("Skipped a record that could not be emitted") }
   end
 
   data("Kafka::ConnectionError" => Kafka::ConnectionError,
@@ -192,41 +202,135 @@ class KafkaGroupInputTest < Test::Unit::TestCase
        "RuntimeError" => RuntimeError)
   def test_emit_events_raises_errors_that_may_go_away(error)
     d = create_driver
-    es = Fluent::MultiEventStream.new
     router = Object.new
-    mock(router).emit_stream("test", es).once { raise error, "output is down" }
+    mock(router).emit_stream("test", is_a(Fluent::MultiEventStream)).once { raise error, "output is down" }
     stub(d.instance).router { router }
 
     assert_raise(error) do
-      d.instance.emit_events("test", es, "topic/0")
+      d.instance.emit_events("test", text_events(['record 1']), "topic/0")
     end
   end
 
   def test_emit_events_raises_when_buffer_stays_full
     d = create_driver(CONFIG + "retry_emit_limit 1\n")
     d.instance.instance_variable_set(:@consumer, Object.new)
-    es = Fluent::MultiEventStream.new
     router = Object.new
-    mock(router).emit_stream("test", es).twice { raise Fluent::KafkaGroupInput::BufferError, "buffer space has too many data" }
+    mock(router).emit_stream("test", is_a(Fluent::MultiEventStream)).twice { raise Fluent::KafkaGroupInput::BufferError, "buffer space has too many data" }
     stub(d.instance).router { router }
     stub(d.instance).sleep
 
     assert_raise_message("Exceeds retry_emit_limit") do
-      d.instance.emit_events("test", es, "topic/0")
+      d.instance.emit_events("test", text_events(['record 1']), "topic/0")
     end
     assert_false d.logs.any? { |log| log.include?("Skipped records that could not be emitted") }
   end
 
   def test_emit_events_stops_retrying_on_shutdown
     d = create_driver
-    es = Fluent::MultiEventStream.new
     router = Object.new
-    mock(router).emit_stream("test", es).once { raise Fluent::KafkaGroupInput::BufferError, "buffer space has too many data" }
+    mock(router).emit_stream("test", is_a(Fluent::MultiEventStream)).once { raise Fluent::KafkaGroupInput::BufferError, "buffer space has too many data" }
     stub(d.instance).router { router }
 
     assert_raise(Fluent::KafkaGroupInput::ForShutdown) do
-      d.instance.emit_events("test", es, "topic/0")
+      d.instance.emit_events("test", text_events(['record 1']), "topic/0")
     end
+  end
+
+  # Like a buffered output that cannot format a record, writes nothing from a stream with the record "bad"
+  class BadRecordRouter
+    attr_reader :emitted
+
+    def initialize(&on_emit)
+      @emitted = []
+      @on_emit = on_emit
+    end
+
+    def emit_stream(tag, es)
+      records = []
+      es.each { |_time, record| records << record['message'] }
+      raise JSON::GeneratorError, "cannot format" if records.include?('bad')
+      @on_emit.call(records) if @on_emit
+      @emitted << [tag, records]
+    end
+  end
+
+  def test_emit_events_emits_records_one_by_one_to_skip_only_records_that_fail_to_emit
+    d = create_driver(CONFIG + "emit_one_by_one_on_unrecoverable_error true\n")
+    router = BadRecordRouter.new
+    stub(d.instance).router { router }
+
+    assert_nothing_raised do
+      d.instance.emit_events("test", text_events(['record 1', 'bad', 'record 3', 'bad']), "topic/0")
+    end
+    assert_equal([['test', ['record 1']], ['test', ['record 3']]], router.emitted)
+    warnings = d.logs.select { |log| log.include?("Skipped a record that could not be emitted from topic/0") }
+    assert_equal(['offset=11', 'offset=13'], warnings.map { |log| log[/offset=\d+/] })
+    assert_false d.logs.any? { |log| log.include?("Skipped records that could not be emitted") }
+  end
+
+  def test_emit_events_retries_full_buffer_while_emitting_records_one_by_one
+    d = create_driver(CONFIG + "emit_one_by_one_on_unrecoverable_error true\n")
+    d.instance.instance_variable_set(:@consumer, Object.new)
+    full = true
+    router = BadRecordRouter.new { |records|
+      if records == ['record 3'] && full
+        full = false
+        raise Fluent::KafkaGroupInput::BufferError, "buffer space has too many data"
+      end
+    }
+    stub(d.instance).router { router }
+    mock(d.instance).sleep(1).once
+
+    d.instance.emit_events("test", text_events(['record 1', 'bad', 'record 3']), "topic/0")
+    assert_equal([['test', ['record 1']], ['test', ['record 3']]], router.emitted)
+  end
+
+  def test_emit_events_raises_errors_that_may_go_away_while_emitting_records_one_by_one
+    d = create_driver(CONFIG + "emit_one_by_one_on_unrecoverable_error true\n")
+    router = BadRecordRouter.new { |records| raise Errno::ENOSPC, "disk is full" if records == ['record 3'] }
+    stub(d.instance).router { router }
+
+    assert_raise(Errno::ENOSPC) do
+      d.instance.emit_events("test", text_events(['record 1', 'bad', 'record 3']), "topic/0")
+    end
+  end
+
+  data("by default" => [false, [['record 1', 'bad', 'record 3'], []], [], 1],
+       "emit_one_by_one_on_unrecoverable_error" => [true, [['record 1', 'bad', 'record 3', 'record 1', 'bad', 'record 3'], ['record 1', 'record 3']], ['offset=1'], 0])
+  def test_process_batch_with_copy_whose_second_store_fails(data)
+    emit_one_by_one, expected_written, expected_record_warnings, expected_stream_warnings = data
+    d = create_driver(CONFIG + "emit_one_by_one_on_unrecoverable_error #{emit_one_by_one}\n")
+    router, stores = create_copy_router
+    stub(d.instance).router { router }
+    messages = ['record 1', 'bad', 'record 3'].each_with_index.map { |value, i| FakeMessage.new(value, nil, i, Time.now, {}) }
+
+    d.instance.process_batch(FakeBatch.new(TOPIC_NAME, 0, messages))
+
+    assert_equal(expected_written, stores.map(&:written))
+    record_warnings = d.logs.select { |log| log.include?("Skipped a record that could not be emitted from #{TOPIC_NAME}/0") }
+    assert_equal(expected_record_warnings, record_warnings.map { |log| log[/offset=\d+/] })
+    assert_equal(expected_stream_warnings, d.logs.count { |log| log.include?("Skipped records that could not be emitted from #{TOPIC_NAME}/0") })
+  end
+
+  def test_process_batch_emits_records_built_again_from_messages_one_by_one
+    d = create_driver(%[
+      brokers localhost:9092
+      consumer_group fluentd
+      format json
+      time_source record
+      emit_one_by_one_on_unrecoverable_error true
+      topics #{TOPIC_NAME}
+    ])
+    output = RecordOutput.new
+    router = create_parser_filter_router(output)
+    stub(d.instance).router { router }
+    messages = parser_filter_payloads.each_with_index.map { |payload, i| FakeMessage.new(payload, nil, i, Time.now, {}) }
+
+    d.instance.process_batch(FakeBatch.new(TOPIC_NAME, 0, messages))
+
+    assert_equal(parsed_records_without_the_3rd, output.written)
+    warnings = d.logs.select { |log| log.include?("Skipped a record that could not be emitted from #{TOPIC_NAME}/0") }
+    assert_equal(['offset=2'], warnings.map { |log| log[/offset=\d+/] })
   end
 
   class RecordTimeTest < self
@@ -460,6 +564,27 @@ class KafkaGroupInputTest < Test::Unit::TestCase
       }
       assert_equal([['app.a', ['record 1']], ['app.b', ['record 3']]], router.emitted)
       assert_true d.logs.any? { |log| log.include?("Skipped records that could not be emitted") && log.include?("app.bad") }
+    end
+
+    def test_emits_records_of_tag_that_fails_to_emit_one_by_one
+      d = create_driver(%[
+        brokers localhost:9092
+        consumer_group fluentd
+        format json
+        tag_source record
+        emit_one_by_one_on_unrecoverable_error true
+        topics #{TOPIC_NAME}
+      ])
+      router = BadRecordRouter.new
+      stub(d.instance).router { router }
+
+      d.instance.process_batch_with_record_tag(FakeBatch.new(TOPIC_NAME, 0, [tagged_message('app.a', 'record 1', 0),
+                                                                             tagged_message('app.a', 'bad', 1),
+                                                                             tagged_message('app.b', 'record 3', 2),
+                                                                             tagged_message('app.a', 'record 4', 3)]))
+      assert_equal([['app.a', ['record 1']], ['app.a', ['record 4']], ['app.b', ['record 3']]], router.emitted)
+      warnings = d.logs.select { |log| log.include?("Skipped a record that could not be emitted from #{TOPIC_NAME}/0") }
+      assert_equal(['offset=1'], warnings.map { |log| log[/offset=\d+/] })
     end
 
     # An output may change the tag in place, as HandleTagNameMixin#filter_record does.

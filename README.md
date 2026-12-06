@@ -84,6 +84,7 @@ Consume events by single consumer.
       message_key <key (Optional, for text format only, default is message)>
       add_prefix <tag prefix (Optional)>
       add_suffix <tag suffix (Optional)>
+      emit_one_by_one_on_unrecoverable_error <If true, emit the records of an event stream that fails with an unrecoverable error one by one, and skip only the ones that fail> :default => false
 
       # Optionally, you can manage topic offset by using zookeeper
       offset_zookeeper    <zookeer node list (<zookeeper1_host>:<zookeeper1_port>,<zookeeper2_host>:<zookeeper2_port>,..)>
@@ -118,6 +119,8 @@ See also [ruby-kafka README](https://github.com/zendesk/ruby-kafka#consuming-mes
 
 Consuming topic name is used for event tag. So when the target topic name is `app_event`, the tag is `app_event`. If you want to modify tag, use `add_prefix` or `add_suffix` parameters. With `add_prefix kafka`, the tag is `kafka.app_event`.
 
+When emitting records fails with an error that would come back if they were fetched again, such as an output that cannot format a record (`TypeError` or `JSON::GeneratorError`), the plugin skips the records with a warning and moves on. These are the errors that Fluentd does not retry on flush, and `JSON::NestingError`. By default, it skips all the records that were emitted together: the records of the fetched batch, or with `tag_source record`, the records of the batch that have the same tag. With `emit_one_by_one_on_unrecoverable_error true`, it emits these records again one by one, built again from their Kafka messages, and skips only the records that fail, with a warning for each that shows its offset. Some records can then reach an output twice. An output that wrote some of the records before the error, such as a non-buffered output or a store of `copy`, gets them again. If another error, such as a full buffer, stops the plugin while it emits the records one by one, the offset is kept, so the next fetch emits the records before that error again. With `<label @ERROR>`, Fluentd sends the records to that label instead, so nothing is skipped and this parameter has no effect.
+
 ### Input plugin (@type 'kafka_group', supports kafka group)
 
 Consume events by kafka consumer group features..
@@ -135,6 +138,7 @@ Consume events by kafka consumer group features..
       add_prefix <tag prefix (Optional)>
       add_suffix <tag suffix (Optional)>
       retry_emit_limit <Wait retry_emit_limit x 1s when BuffereQueueLimitError happens. The default is nil and it means waiting until BufferQueueLimitError is resolved>
+      emit_one_by_one_on_unrecoverable_error <If true, emit the records of an event stream that fails with an unrecoverable error one by one, and skip only the ones that fail> :default => false
       use_record_time (Deprecated. Use 'time_source record' instead.) <If true, replace event time with contents of 'time' field of fetched record>
       time_source <source for message timestamp (now|kafka|record)> :default => now
       time_format <string (Optional when use_record_time is used)>
@@ -160,6 +164,8 @@ See also [ruby-kafka README](https://github.com/zendesk/ruby-kafka#consuming-mes
 
 Consuming topic name is used for event tag. So when the target topic name is `app_event`, the tag is `app_event`. If you want to modify tag, use `add_prefix` or `add_suffix` parameter. With `add_prefix kafka`, the tag is `kafka.app_event`.
 
+When emitting records fails with an error that would come back if they were fetched again, such as an output that cannot format a record (`TypeError` or `JSON::GeneratorError`), the plugin skips the records with a warning and moves on. These are the errors that Fluentd does not retry on flush, and `JSON::NestingError`. By default, it skips all the records that were emitted together: the records of the fetched batch, or with `tag_source record`, the records of the batch that have the same tag. With `emit_one_by_one_on_unrecoverable_error true`, it emits these records again one by one, built again from their Kafka messages, and skips only the records that fail, with a warning for each that shows its offset. Some records can then reach an output twice. An output that wrote some of the records before the error, such as a non-buffered output or a store of `copy`, gets them again. If another error, such as an output that is down, stops the plugin while it emits the records one by one, the consumer restarts and fetches the batch again, so the records before that error are emitted again. With `<label @ERROR>`, Fluentd sends the records to that label instead, so nothing is skipped and this parameter has no effect.
+
 ### Input plugin (@type 'rdkafka_group', supports kafka consumer groups, uses rdkafka-ruby)
 
 :warning: **The in_rdkafka_group consumer was not yet tested under heavy production load. Use it at your own risk!**
@@ -176,6 +182,7 @@ With the introduction of the rdkafka-ruby based input plugin we hope to support 
       add_prefix <tag prefix (Optional)>
       add_suffix <tag suffix (Optional)>
       retry_emit_limit <Wait retry_emit_limit x 1s when BuffereQueueLimitError happens. The default is nil and it means waiting until BufferQueueLimitError is resolved>
+      emit_one_by_one_on_unrecoverable_error <If true, emit the records of an event stream that fails with an unrecoverable error one by one, and skip only the ones that fail> :default => false
       use_record_time (Deprecated. Use 'time_source record' instead.) <If true, replace event time with contents of 'time' field of fetched record>
       time_source <source for message timestamp (now|kafka|record)> :default => now
       time_format <string (Optional when use_record_time is used)>
@@ -212,6 +219,8 @@ Unlike `kafka_group`, this plugin has no `text` format. Use `format none` to put
 Consuming topic name is used for event tag. So when the target topic name is `app_event`, the tag is `app_event`. If you want to modify tag, use `add_prefix` or `add_suffix` parameter. With `add_prefix kafka`, the tag is `kafka.app_event`.
 
 With `tag_source record`, the value of the `record_tag_key` field in each record is used for event tag instead of the topic name, and `add_prefix` and `add_suffix` are applied to it in the same way. The value must be a string that Kafka would accept as a topic name: 1 to 249 characters of `a-z`, `A-Z`, `0-9`, `.`, `_` and `-`, and not `.` or `..`. Other records, including records that are not a map (for example, a JSON string), are skipped with a warning. Anyone who can write to the topic chooses this tag. To keep these events away from your other `<match>` sections, set `@label @KAFKA` (any label name) in this `<source>`, and put their `<filter>` and `<match>` sections in `<label @KAFKA>`.
+
+When emitting records fails with an error that would come back if they were fetched again, such as an output that cannot format a record (`TypeError` or `JSON::GeneratorError`), the plugin skips the records with a warning and moves on. These are the errors that Fluentd does not retry on flush, and `JSON::NestingError`. By default, it skips all the records that were emitted together: the records of the batch, or with `tag_source record`, the records of the batch that have the same tag. With `emit_one_by_one_on_unrecoverable_error true`, it emits these records again one by one, built again from their Kafka messages, and skips only the records that fail, with a warning for each that shows its partition and offset. Some records can then reach an output twice. An output that wrote some of the records before the error, such as a non-buffered output or a store of `copy`, gets them again. With `<label @ERROR>`, Fluentd sends the records to that label instead, so nothing is skipped and this parameter has no effect.
 
 ### Output plugin
 
