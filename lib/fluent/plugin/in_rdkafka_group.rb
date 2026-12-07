@@ -153,31 +153,35 @@ class Fluent::Plugin::RdKafkaGroupInput < Fluent::Plugin::Input
       begin
         require 'oj'
         Oj.default_options = Fluent::DEFAULT_OJ_OPTIONS
-        Proc.new { |msg| Oj.load(msg.payload) }
+        Proc.new { |msg, &block| block.call(nil, Oj.load(msg.payload)) }
       rescue LoadError
         require 'json'
-        Proc.new { |msg| JSON.parse(msg.payload, allow_duplicate_key: true) }
+        Proc.new { |msg, &block| block.call(nil, JSON.parse(msg.payload, allow_duplicate_key: true)) }
       end
     when 'ltsv'
       require 'ltsv'
-      Proc.new { |msg| LTSV.parse(as_utf8(msg.payload), {:symbolize_keys => false}).first }
+      Proc.new { |msg, &block| block.call(nil, LTSV.parse(as_utf8(msg.payload), {:symbolize_keys => false}).first) }
     when 'msgpack'
       require 'msgpack'
-      Proc.new { |msg| MessagePack.unpack(msg.payload) }
+      Proc.new { |msg, &block| block.call(nil, MessagePack.unpack(msg.payload)) }
     when 'text'
       # Without a third-party text parser, only the deprecated `type text` in <parse> reaches here.
-      Proc.new { |msg| {@message_key => as_utf8(msg.payload)} }
+      Proc.new { |msg, &block| block.call(nil, {@message_key => as_utf8(msg.payload)}) }
     else
       @custom_parser = parser_create(usage: 'in-rdkafka-plugin', conf: parser_conf)
       # The inputs use the time of the parser only for `time_source record`. Get nil
       # instead of the current time when the message has no time for the parser, so
       # that the current time does not replace a time field that cannot be used.
       @custom_parser.estimate_current_event = false if @custom_parser.respond_to?(:estimate_current_event=)
-      Proc.new { |msg, &time_callback|
-        @custom_parser.parse(as_utf8(msg.payload)) {|time, record|
-          time_callback.call(time) if time_callback
-          record
+      Proc.new { |msg, &block|
+        yielded = false
+        record = @custom_parser.parse(as_utf8(msg.payload)) { |time, r|
+          yielded = true
+          block.call(time, r)
+          r
         }
+        # Some custom parsers return the record and do not call the block.
+        block.call(nil, record.is_a?(Hash) ? record : nil) unless yielded || record.nil?
       }
     end
   end
@@ -273,6 +277,29 @@ class Fluent::Plugin::RdKafkaGroupInput < Fluent::Plugin::Input
     yield batch if batch
   end
 
+  # Yields each event of the messages. The parser Proc yields the time and the record
+  # of each event. The custom parser can yield more than one event for a message, or
+  # a nil record for text that does not match. The time is nil for the other formats.
+  # index is the position of the event in the events of its message.
+  def each_event(batch)
+    batch.messages.each { |msg|
+      begin
+        index = -1
+        @parser_proc.call(msg) { |time, record|
+          index += 1
+          if record.nil?
+            log.warn "skipped data that was not parsed into a record in #{msg.topic}/#{msg.partition}", :value => msg.payload, :offset => msg.offset
+            next
+          end
+          yield msg, time, record, index
+        }
+      rescue => e
+        log.warn "parser error in #{msg.topic}/#{msg.partition}", :error => e.to_s, :value => msg.payload, :offset => msg.offset
+        log.debug_backtrace
+      end
+    }
+  end
+
   def run
     while @consumer
       begin
@@ -283,10 +310,8 @@ class Fluent::Plugin::RdKafkaGroupInput < Fluent::Plugin::Input
           topic_tag = @add_prefix + "." + topic_tag if @add_prefix
           topic_tag = topic_tag + "." + @add_suffix if @add_suffix
 
-          batch.messages.each { |msg|
+          each_event(batch) { |msg, parsed_time, record, index|
             begin
-              parsed_time = nil
-              record = @parser_proc.call(msg) { |time| parsed_time = time }
               if @tag_source == :record
                 tag = record.is_a?(Hash) ? record[@record_tag_key] : nil
                 # Anyone who can write to the topic chooses this tag, and it may be used in a path
@@ -311,7 +336,7 @@ class Fluent::Plugin::RdKafkaGroupInput < Fluent::Plugin::Input
                 log.fatal "BUG: invalid time_source: #{@time_source}"
               end
               add_message_fields(record, msg)
-              (events[tag] ||= []) << [record_time, record, msg]
+              (events[tag] ||= []) << [record_time, record, msg, index]
             rescue => e
               log.warn "parser error in #{msg.topic}/#{msg.partition}", :error => e.to_s, :value => msg.payload, :offset => msg.offset
               log.debug_backtrace
@@ -336,18 +361,19 @@ class Fluent::Plugin::RdKafkaGroupInput < Fluent::Plugin::Input
 
   def add_message_fields(record, msg)
     if @kafka_message_key
-      record[@kafka_message_key] = as_utf8(msg.key)
+      record[@kafka_message_key] = as_utf8(msg.key).dup
     end
     if @add_headers
       msg.headers.each_pair { |k, v|
         # rdkafka returns the values of a repeated header as an Array.
-        record[as_utf8(k)] = v.is_a?(Array) ? v.map { |e| as_utf8(e) } : as_utf8(v)
+        record[as_utf8(k)] = v.is_a?(Array) ? v.map { |e| as_utf8(e).dup } : as_utf8(v).dup
       }
     end
     record
   end
 
-  # events has [time, record, msg] for each event, where msg is the Kafka message that the event was built from.
+  # events has [time, record, msg, index] for each event, where msg is the Kafka message that the event was built from,
+  # and index is the position of the event in the events of msg.
   def emit_events(tag, events, source)
     es = Fluent::MultiEventStream.new
     events.each { |time, record, _msg| es.add(time, record) }
@@ -382,8 +408,8 @@ class Fluent::Plugin::RdKafkaGroupInput < Fluent::Plugin::Input
       elsif events.size > 1
         # One record is enough to fail the whole stream. Emit the records one by one to skip only the ones that fail.
         # Outputs that wrote some of the records before the error, such as a store of out_copy, get them again.
-        events.each { |time, _record, msg|
-          emit_events(tag, [[time, rebuild_record(msg), msg]], source)
+        events.each { |time, _record, msg, index|
+          emit_events(tag, [[time, rebuild_record(msg, index), msg, index]], source)
         }
       else
         # A batch can hold the messages of several partitions, so name the partition of the record.
@@ -395,7 +421,9 @@ class Fluent::Plugin::RdKafkaGroupInput < Fluent::Plugin::Input
 
   # Filters and outputs may change a record in place, even when the emit fails.
   # So build the record again from its Kafka message, as run does.
-  def rebuild_record(msg)
-    add_message_fields(@parser_proc.call(msg), msg)
+  def rebuild_record(msg, index)
+    records = []
+    @parser_proc.call(msg) { |_time, record| records << record }
+    add_message_fields(records[index], msg)
   end
 end
