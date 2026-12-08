@@ -1101,6 +1101,55 @@ class RdkafkaGroupInputTest < Test::Unit::TestCase
 
       assert_equal([['a', 'bad', 'c', 'a', 'bad', 'c'], ['a', 'c']], stores.map(&:written))
     end
+
+    # The parser raises after the first event of a message. Building the records again keeps the events before the error.
+    def test_emit_error_keeps_events_before_parser_error_when_building_records_again
+      d = create_driver(%[
+        topics #{TOPIC_NAME}
+        kafka_configs {"bootstrap.servers": "localhost:9092", "group.id": "test_group"}
+        emit_one_by_one_on_unrecoverable_error true
+        <parse>
+          @type multiline
+          format1 /^(?<time>\\S+) (?<message>[a-z]+)$/
+          time_format %Y-%m-%dT%H:%M:%S%z
+        </parse>
+      ])
+      router, stores = create_copy_router
+      stub(d.instance).router { router }
+      values = ["2020-11-11T07:58:58+0000 a\nnotatime b", '2020-11-11T07:58:58+0000 bad', '2020-11-11T07:58:58+0000 c']
+      messages = values.each_with_index.map { |payload, i|
+        RecordTimeTest::FakeMessage.new(TOPIC_NAME, 0, payload, nil, i, Time.now, {})
+      }
+
+      run_messages(d, messages)
+
+      assert_equal([['a', 'bad', 'c', 'a', 'bad', 'c'], ['a', 'c']], stores.map(&:written))
+    end
+
+    def test_emit_error_parses_each_message_once_when_building_records_again
+      d = create_driver(%[
+        topics #{TOPIC_NAME}
+        kafka_configs {"bootstrap.servers": "localhost:9092", "group.id": "test_group"}
+        emit_one_by_one_on_unrecoverable_error true
+        <parse>
+          @type multiline
+          format1 /^(?<message>[a-z]+)$/
+        </parse>
+      ])
+      parser = d.instance.instance_variable_get(:@parser_proc)
+      calls = 0
+      d.instance.instance_variable_set(:@parser_proc, Proc.new { |msg, &block|
+        calls += 1
+        parser.call(msg, &block)
+      })
+      router, stores = create_copy_router
+      stub(d.instance).router { router }
+
+      run_messages(d, [RecordTimeTest::FakeMessage.new(TOPIC_NAME, 0, "a\nbad\nc", nil, 0, Time.now, {})])
+
+      assert_equal([['a', 'bad', 'c', 'a', 'bad', 'c'], ['a', 'c']], stores.map(&:written))
+      assert_equal(2, calls)
+    end
   end
 
   class ConsumeTest < self

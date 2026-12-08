@@ -352,6 +352,51 @@ class KafkaGroupInputTest < Test::Unit::TestCase
     assert_equal([['a', 'bad', 'c', 'a', 'bad', 'c'], ['a', 'c']], stores.map(&:written))
   end
 
+  # The parser raises after the first event of a message. Building the records again keeps the events before the error.
+  def test_process_batch_keeps_events_before_parser_error_when_building_records_again
+    d = create_driver(%[
+      brokers localhost:9092
+      consumer_group fluentd
+      format multiline
+      format1 /^(?<time>\\S+) (?<message>[a-z]+)$/
+      time_format %Y-%m-%dT%H:%M:%S%z
+      emit_one_by_one_on_unrecoverable_error true
+      topics #{TOPIC_NAME}
+    ])
+    router, stores = create_copy_router
+    stub(d.instance).router { router }
+    values = ["2020-11-11T07:58:58+0000 a\nnotatime b", '2020-11-11T07:58:58+0000 bad', '2020-11-11T07:58:58+0000 c']
+    messages = values.each_with_index.map { |value, i| FakeMessage.new(value, nil, i, Time.now, {}) }
+
+    d.instance.process_batch(FakeBatch.new(TOPIC_NAME, 0, messages))
+
+    assert_equal([['a', 'bad', 'c', 'a', 'bad', 'c'], ['a', 'c']], stores.map(&:written))
+  end
+
+  def test_process_batch_parses_each_message_once_when_building_records_again
+    d = create_driver(%[
+      brokers localhost:9092
+      consumer_group fluentd
+      format multiline
+      format1 /^(?<message>[a-z]+)$/
+      emit_one_by_one_on_unrecoverable_error true
+      topics #{TOPIC_NAME}
+    ])
+    parser = d.instance.instance_variable_get(:@parser_proc)
+    calls = 0
+    d.instance.instance_variable_set(:@parser_proc, Proc.new { |msg, &block|
+      calls += 1
+      parser.call(msg, &block)
+    })
+    router, stores = create_copy_router
+    stub(d.instance).router { router }
+
+    d.instance.process_batch(FakeBatch.new(TOPIC_NAME, 0, [FakeMessage.new("a\nbad\nc", nil, 0, Time.now, {})]))
+
+    assert_equal([['a', 'bad', 'c', 'a', 'bad', 'c'], ['a', 'c']], stores.map(&:written))
+    assert_equal(2, calls)
+  end
+
   class RecordTimeTest < self
     FakeMessage = Struct.new(:value, :key, :offset, :create_time, :headers)
     FakeBatch = Struct.new(:topic, :partition, :messages)

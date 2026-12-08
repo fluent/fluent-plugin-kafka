@@ -442,8 +442,10 @@ class Fluent::KafkaGroupInput < Fluent::Input
       elsif events.size > 1
         # One record is enough to fail the whole stream. Emit the records one by one to skip only the ones that fail.
         # Outputs that wrote some of the records before the error, such as a store of out_copy, get them again.
+        records = {}.compare_by_identity
         events.each { |time, _record, msg, index|
-          emit_events(tag, [[time, rebuild_record(msg, index), msg, index]], source)
+          record = add_message_fields((records[msg] ||= rebuild_records(msg))[index], msg)
+          emit_events(tag, [[time, record, msg, index]], source)
         }
       else
         _time, _record, msg = events.first
@@ -453,10 +455,13 @@ class Fluent::KafkaGroupInput < Fluent::Input
   end
 
   # Filters and outputs may change a record in place, even when the emit fails.
-  # So build the record again from its Kafka message, as process_batch and process_batch_with_record_tag do.
-  def rebuild_record(msg, index)
+  # So build the records again from their Kafka message, as process_batch and process_batch_with_record_tag do.
+  def rebuild_records(msg)
     records = []
     @parser_proc.call(msg) { |_time, record| records << record }
-    add_message_fields(records[index], msg)
+    records
+  rescue
+    # each_event logged this error and kept the events before it.
+    records
   end
 end

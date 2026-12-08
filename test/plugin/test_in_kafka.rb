@@ -435,6 +435,50 @@ class KafkaInputTest < Test::Unit::TestCase
       assert_equal([['a', 'bad', 'c', 'a', 'bad', 'c'], ['a', 'c']], stores.map(&:written))
     end
 
+    # The parser raises after the first event of a message. Building the records again keeps the events before the error.
+    def test_consume_keeps_events_before_parser_error_when_building_records_again
+      input = create_driver(%[
+        @type kafka
+        brokers localhost:9092
+        format multiline
+        format1 /^(?<time>\\S+) (?<message>[a-z]+)$/
+        time_format %Y-%m-%dT%H:%M:%S%z
+        topics #{TOPIC_NAME}
+      ]).instance
+      router, stores = create_copy_router
+      values = ["2020-11-11T07:58:58+0000 a\nnotatime b", '2020-11-11T07:58:58+0000 bad', '2020-11-11T07:58:58+0000 c']
+      messages = values.each_with_index.map { |value, i| FakeMessage.new(value, nil, i, Time.now) }
+      watcher = create_topic_watcher(messages, router, tag_source: :topic, parser: input.instance_variable_get(:@parser_proc),
+                                     emit_one_by_one_on_unrecoverable_error: true)
+      watcher.consume
+
+      assert_equal([['a', 'bad', 'c', 'a', 'bad', 'c'], ['a', 'c']], stores.map(&:written))
+      assert_equal(3, watcher.instance_variable_get(:@next_offset))
+    end
+
+    def test_consume_parses_each_message_once_when_building_records_again
+      input = create_driver(%[
+        @type kafka
+        brokers localhost:9092
+        format multiline
+        format1 /^(?<message>[a-z]+)$/
+        topics #{TOPIC_NAME}
+      ]).instance
+      parser = input.instance_variable_get(:@parser_proc)
+      calls = 0
+      counting_parser = Proc.new { |msg, te, &block|
+        calls += 1
+        parser.call(msg, te, &block)
+      }
+      router, stores = create_copy_router
+      messages = [FakeMessage.new("a\nbad\nc", nil, 0, Time.now)]
+      create_topic_watcher(messages, router, tag_source: :topic, parser: counting_parser,
+                           emit_one_by_one_on_unrecoverable_error: true).consume
+
+      assert_equal([['a', 'bad', 'c', 'a', 'bad', 'c'], ['a', 'c']], stores.map(&:written))
+      assert_equal(2, calls)
+    end
+
     def test_consume_advances_offset_when_every_message_is_skipped
       messages = [
         FakeMessage.new('this is not json', nil, 0, Time.now),
