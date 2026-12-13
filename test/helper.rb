@@ -170,6 +170,17 @@ module EmitOneByOneTestHelper
     end
   end
 
+  # Like an output whose buffer is full once, fails the first stream with BufferOverflowError
+  class OverflowOnceOutput < RecordOutput
+    def emit_events(tag, es)
+      unless @overflowed
+        @overflowed = true
+        raise Fluent::Plugin::Buffer::BufferOverflowError, "buffer space has too many data"
+      end
+      super
+    end
+  end
+
   # Returns a router to output through filter_parser, which removes the field "log" from the records in place
   def create_parser_filter_router(output)
     filter = Fluent::Test::Driver::Filter.new(Fluent::Plugin::ParserFilter).configure(%[

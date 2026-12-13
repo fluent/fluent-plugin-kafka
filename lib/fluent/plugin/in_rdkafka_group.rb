@@ -375,10 +375,10 @@ class Fluent::Plugin::RdKafkaGroupInput < Fluent::Plugin::Input
   # events has [time, record, msg, index] for each event, where msg is the Kafka message that the event was built from,
   # and index is the position of the event in the events of msg.
   def emit_events(tag, events, source)
-    es = Fluent::MultiEventStream.new
-    events.each { |time, record, _msg| es.add(time, record) }
     retries = 0
     begin
+      es = Fluent::MultiEventStream.new
+      events.each { |time, record, _msg| es.add(time, record) }
       # Hash keys are frozen copies. Some v0.12 style outputs change the tag in place.
       # Copy it on every attempt, so a retry does not get the changed tag.
       router.emit_stream(tag.dup, es)
@@ -386,6 +386,9 @@ class Fluent::Plugin::RdKafkaGroupInput < Fluent::Plugin::Input
       log.warn "Skipped records larger than the buffer chunk limit size", :tag => tag, :error => e.to_s
     rescue BufferError
       raise ForShutdown if @consumer.nil?
+
+      # The failed attempt may have changed the records, so retry with records built again.
+      events = rebuild_events(events)
 
       if @retry_emit_limit.nil?
         sleep 1
@@ -408,11 +411,7 @@ class Fluent::Plugin::RdKafkaGroupInput < Fluent::Plugin::Input
       elsif events.size > 1
         # One record is enough to fail the whole stream. Emit the records one by one to skip only the ones that fail.
         # Outputs that wrote some of the records before the error, such as a store of out_copy, get them again.
-        records = {}.compare_by_identity
-        events.each { |time, _record, msg, index|
-          record = add_message_fields((records[msg] ||= rebuild_records(msg))[index], msg)
-          emit_events(tag, [[time, record, msg, index]], source)
-        }
+        rebuild_events(events).each { |event| emit_events(tag, [event], source) }
       else
         # A batch can hold the messages of several partitions, so name the partition of the record.
         _time, _record, msg = events.first
@@ -423,6 +422,13 @@ class Fluent::Plugin::RdKafkaGroupInput < Fluent::Plugin::Input
 
   # Filters and outputs may change a record in place, even when the emit fails.
   # So build the records again from their Kafka message, as run does.
+  def rebuild_events(events)
+    records = {}.compare_by_identity
+    events.map { |time, _record, msg, index|
+      [time, add_message_fields((records[msg] ||= rebuild_records(msg))[index], msg), msg, index]
+    }
+  end
+
   def rebuild_records(msg)
     records = []
     @parser_proc.call(msg) { |_time, record| records << record }

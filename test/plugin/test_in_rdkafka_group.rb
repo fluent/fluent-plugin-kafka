@@ -1056,6 +1056,32 @@ class RdkafkaGroupInputTest < Test::Unit::TestCase
       assert_equal(expected_stream_warnings, d.logs.count { |log| log.include?("Skipped records that could not be emitted from #{TOPIC_NAME}") })
     end
 
+    def test_full_buffer_is_retried_with_records_built_again_from_messages
+      d = create_driver(%[
+        topics #{TOPIC_NAME}
+        kafka_configs {"bootstrap.servers": "localhost:9092", "group.id": "test_group"}
+        time_source record
+        max_batch_size 2
+        <parse>
+          @type json
+        </parse>
+      ])
+      output = OverflowOnceOutput.new
+      router = create_parser_filter_router(output)
+      stub(d.instance).router { router }
+      mock(d.instance).sleep(1).once
+      # FakeConsumer drops the consumer once the messages run out, and emit_events does not retry without one.
+      # So the first batch of 2 fails and is retried, and the last message comes in a batch of its own.
+      messages = parser_filter_payloads.values_at(0, 1, 3).each_with_index.map { |payload, i|
+        RecordTimeTest::FakeMessage.new(TOPIC_NAME, 0, payload, nil, i, Time.now, {})
+      }
+
+      run_messages(d, messages)
+
+      assert_equal(parsed_records_without_the_3rd.first(3), output.written)
+      assert_false d.logs.any? { |log| log.include?("log does not exist") }
+    end
+
     def test_emit_error_emits_records_built_again_from_messages_one_by_one
       d = create_driver(%[
         topics #{TOPIC_NAME}
