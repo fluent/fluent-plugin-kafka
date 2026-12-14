@@ -192,7 +192,7 @@ class Fluent::KafkaGroupInput < Fluent::Input
       @custom_parser.estimate_current_event = false if @custom_parser.respond_to?(:estimate_current_event=)
       Proc.new { |msg, &block|
         yielded = false
-        record = @custom_parser.parse(as_utf8(msg.value)) { |time, r|
+        record = @custom_parser.parse(as_utf8(msg.value).dup) { |time, r|
           yielded = true
           block.call(time, r)
           r
@@ -421,21 +421,15 @@ class Fluent::KafkaGroupInput < Fluent::Input
     rescue BufferError
       raise ForShutdown if @consumer.nil?
 
+      if @retry_emit_limit
+        raise RuntimeError, "Exceeds retry_emit_limit" unless retries < @retry_emit_limit
+        retries += 1
+      end
+
+      sleep 1
       # The failed attempt may have changed the records, so retry with records built again.
       events = rebuild_events(events)
-
-      if @retry_emit_limit.nil?
-        sleep 1
-        retry
-      end
-
-      if retries < @retry_emit_limit
-        retries += 1
-        sleep 1
-        retry
-      else
-        raise RuntimeError, "Exceeds retry_emit_limit"
-      end
+      retry
     rescue *Fluent::KafkaPluginUtil::EmitErrors::UNRECOVERABLE_ERRORS => e
       # Fetching these records again would fail in the same way and block the partition,
       # for example when the output cannot format a record.
@@ -457,8 +451,10 @@ class Fluent::KafkaGroupInput < Fluent::Input
   # So build the records again from their Kafka message, as process_batch and process_batch_with_record_tag do.
   def rebuild_events(events)
     records = {}.compare_by_identity
-    events.map { |time, _record, msg, index|
-      [time, add_message_fields((records[msg] ||= rebuild_records(msg))[index], msg), msg, index]
+    events.map { |time, record, msg, index|
+      rebuilt = (records[msg] ||= rebuild_records(msg))[index]
+      # The parser may not build the record again, for example when it times out. Keep the record of the failed attempt then.
+      [time, rebuilt.nil? ? record : add_message_fields(rebuilt, msg), msg, index]
     }
   end
 

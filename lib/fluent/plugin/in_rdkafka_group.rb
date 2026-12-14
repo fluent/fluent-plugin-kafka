@@ -175,7 +175,7 @@ class Fluent::Plugin::RdKafkaGroupInput < Fluent::Plugin::Input
       @custom_parser.estimate_current_event = false if @custom_parser.respond_to?(:estimate_current_event=)
       Proc.new { |msg, &block|
         yielded = false
-        record = @custom_parser.parse(as_utf8(msg.payload)) { |time, r|
+        record = @custom_parser.parse(as_utf8(msg.payload).dup) { |time, r|
           yielded = true
           block.call(time, r)
           r
@@ -387,21 +387,15 @@ class Fluent::Plugin::RdKafkaGroupInput < Fluent::Plugin::Input
     rescue BufferError
       raise ForShutdown if @consumer.nil?
 
+      if @retry_emit_limit
+        raise RuntimeError, "Exceeds retry_emit_limit" unless retries < @retry_emit_limit
+        retries += 1
+      end
+
+      sleep 1
       # The failed attempt may have changed the records, so retry with records built again.
       events = rebuild_events(events)
-
-      if @retry_emit_limit.nil?
-        sleep 1
-        retry
-      end
-
-      if retries < @retry_emit_limit
-        retries += 1
-        sleep 1
-        retry
-      else
-        raise RuntimeError, "Exceeds retry_emit_limit"
-      end
+      retry
     rescue *Fluent::KafkaPluginUtil::EmitErrors::UNRECOVERABLE_ERRORS => e
       # The offsets are already stored and committed on close, so these records are not fetched again either.
       # Skipping saves closing the consumer and waiting retry_wait_seconds before the next poll.
@@ -424,8 +418,10 @@ class Fluent::Plugin::RdKafkaGroupInput < Fluent::Plugin::Input
   # So build the records again from their Kafka message, as run does.
   def rebuild_events(events)
     records = {}.compare_by_identity
-    events.map { |time, _record, msg, index|
-      [time, add_message_fields((records[msg] ||= rebuild_records(msg))[index], msg), msg, index]
+    events.map { |time, record, msg, index|
+      rebuilt = (records[msg] ||= rebuild_records(msg))[index]
+      # The parser may not build the record again, for example when it times out. Keep the record of the failed attempt then.
+      [time, rebuilt.nil? ? record : add_message_fields(rebuilt, msg), msg, index]
     }
   end
 

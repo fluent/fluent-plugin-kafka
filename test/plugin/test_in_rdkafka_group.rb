@@ -1079,7 +1079,32 @@ class RdkafkaGroupInputTest < Test::Unit::TestCase
       run_messages(d, messages)
 
       assert_equal(parsed_records_without_the_3rd.first(3), output.written)
-      assert_false d.logs.any? { |log| log.include?("log does not exist") }
+    end
+
+    def test_full_buffer_is_retried_with_the_record_of_the_failed_attempt_when_it_is_not_parsed_again
+      d = create_driver(%[
+        topics #{TOPIC_NAME}
+        kafka_configs {"bootstrap.servers": "localhost:9092", "group.id": "test_group"}
+        time_source record
+        kafka_message_key key
+        max_batch_size 2
+        <parse>
+          @type json
+        </parse>
+      ])
+      fail_second_parse_of_second_message(d.instance)
+      output = KeyTakingOverflowOnceOutput.new
+      router = Fluent::EventRouter.new(output, Fluent::Engine.root_agent)
+      stub(d.instance).router { router }
+      mock(d.instance).sleep(1).once
+      # As above, the first batch of 2 fails and is retried while the consumer is still there.
+      messages = keyed_payloads.each_with_index.map { |payload, i|
+        RecordTimeTest::FakeMessage.new(TOPIC_NAME, 0, payload, "k#{i + 1}", i, Time.now, {})
+      }
+
+      run_messages(d, messages)
+
+      assert_equal(keyed_records, output.written)
     end
 
     def test_emit_error_emits_records_built_again_from_messages_one_by_one

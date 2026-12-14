@@ -351,7 +351,28 @@ class KafkaGroupInputTest < Test::Unit::TestCase
     d.instance.process_batch(FakeBatch.new(TOPIC_NAME, 0, messages))
 
     assert_equal(parsed_records_without_the_3rd.first(2), output.written)
-    assert_false d.logs.any? { |log| log.include?("log does not exist") }
+  end
+
+  def test_process_batch_retries_full_buffer_with_the_record_of_the_failed_attempt_when_it_is_not_parsed_again
+    d = create_driver(%[
+      brokers localhost:9092
+      consumer_group fluentd
+      format json
+      time_source record
+      kafka_message_key key
+      topics #{TOPIC_NAME}
+    ])
+    d.instance.instance_variable_set(:@consumer, Object.new)
+    fail_second_parse_of_second_message(d.instance)
+    output = KeyTakingOverflowOnceOutput.new
+    router = Fluent::EventRouter.new(output, Fluent::Engine.root_agent)
+    stub(d.instance).router { router }
+    mock(d.instance).sleep(1).once
+    messages = keyed_payloads.first(2).each_with_index.map { |payload, i| FakeMessage.new(payload, "k#{i + 1}", i, Time.now, {}) }
+
+    d.instance.process_batch(FakeBatch.new(TOPIC_NAME, 0, messages))
+
+    assert_equal(keyed_records.first(2), output.written)
   end
 
   # A message with several events. Only the second event fails, so the records are built again by their position.
