@@ -166,7 +166,7 @@ class Fluent::Plugin::RdKafkaGroupInput < Fluent::Plugin::Input
       Proc.new { |msg, &block| block.call(nil, MessagePack.unpack(msg.payload)) }
     when 'text'
       # Without a third-party text parser, only the deprecated `type text` in <parse> reaches here.
-      Proc.new { |msg, &block| block.call(nil, {@message_key => as_utf8(msg.payload)}) }
+      Proc.new { |msg, &block| block.call(nil, {@message_key => as_utf8(msg.payload).dup}) }
     else
       @custom_parser = parser_create(usage: 'in-rdkafka-plugin', conf: parser_conf)
       # The inputs use the time of the parser only for `time_source record`. Get nil

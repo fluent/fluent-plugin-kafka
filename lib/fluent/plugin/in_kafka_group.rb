@@ -182,7 +182,7 @@ class Fluent::KafkaGroupInput < Fluent::Input
       require 'msgpack'
       Proc.new { |msg, &block| block.call(nil, MessagePack.unpack(msg.value)) }
     when 'text'
-      Proc.new { |msg, &block| block.call(nil, {@message_key => as_utf8(msg.value)}) }
+      Proc.new { |msg, &block| block.call(nil, {@message_key => as_utf8(msg.value).dup}) }
     else
       @custom_parser = Fluent::Plugin.new_parser(conf['format'])
       @custom_parser.configure(conf)
