@@ -1203,6 +1203,107 @@ class RdkafkaGroupInputTest < Test::Unit::TestCase
     end
   end
 
+  class ShutdownTest < self
+    # A buffered output that keeps the records that it writes
+    class BufferedStoreOutput < Fluent::Plugin::Output
+      Fluent::Plugin.register_output('rdkafka_group_test_buffered_store', self)
+
+      attr_reader :written
+
+      def initialize
+        super
+        @written = []
+      end
+
+      def write(chunk)
+        chunk.each { |_time, record| @written << record }
+      end
+    end
+
+    # Returns the messages once the test lets it start, then nothing
+    class StartedConsumer
+      def initialize(messages, started)
+        @messages = messages
+        @started = started
+      end
+
+      def poll(_timeout)
+        @started.pop if @started
+        @started = nil
+        return @messages.shift unless @messages.empty?
+
+        sleep 0.01
+        nil
+      end
+
+      def close
+      end
+    end
+
+    def test_records_waiting_to_retry_full_buffer_are_emitted_when_fluentd_stops
+      agent = Fluent::Engine.root_agent
+      agent.configure(Fluent::Config.parse(<<~CONF, 'test.conf'))
+        <source>
+          @type rdkafka_group
+          topics #{TOPIC_NAME}
+          kafka_configs {"bootstrap.servers": "localhost:9092", "group.id": "test_group"}
+          <parse>
+            @type none
+          </parse>
+        </source>
+        <match **>
+          @type rdkafka_group_test_buffered_store
+          <buffer>
+            @type memory
+            chunk_limit_size 1k
+            total_limit_size 1k
+            flush_mode interval
+            flush_interval 60s
+            flush_thread_burst_interval 0.01
+            flush_at_shutdown true
+          </buffer>
+        </match>
+      CONF
+      input = agent.inputs.first
+      output = agent.outputs.first
+
+      messages = %w[a b c].each_with_index.map { |payload, i|
+        RecordTimeTest::FakeMessage.new(TOPIC_NAME, 0, payload, nil, i, Time.now, {})
+      }
+      started = Queue.new
+      stub(input).setup_consumer { StartedConsumer.new(messages.dup, started) }
+      # emit_events sleeps before it retries a full buffer. Sleep until Fluentd stops and wakes the thread up.
+      retrying = Queue.new
+      stub(input).sleep { |_sec|
+        retrying << true
+        Kernel.sleep
+      }
+      # Like the rebuild of a large batch, take a while to build the records again before the retry
+      parser = input.instance_variable_get(:@parser_proc)
+      parses = 0
+      input.instance_variable_set(:@parser_proc, Proc.new { |msg, &block|
+        sleep 0.2 if (parses += 1) > messages.size
+        parser.call(msg, &block)
+      })
+
+      agent.start
+      # Fill the buffer, so that the batch fails with BufferOverflowError
+      es = Fluent::MultiEventStream.new
+      2.times { es.add(Fluent::Engine.now, {'fill' => 'x' * 600}) }
+      output.emit_events('fill', es)
+      assert_false output.buffer.storable?
+
+      started << true
+      assert_true retrying.pop(timeout: 10)
+      # The buffer has room again, and Fluentd stops while the input waits to retry
+      output.force_flush
+      sleep 0.01 until output.buffer.storable?
+      agent.shutdown
+
+      assert_equal(%w[a b c], output.written.filter_map { |record| record['message'] })
+    end
+  end
+
   class ConsumeTest < self
     TOPIC_NAME = "kafka-input-#{SecureRandom.uuid}"
 

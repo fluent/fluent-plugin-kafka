@@ -76,6 +76,9 @@ class Fluent::Plugin::RdKafkaGroupInput < Fluent::Plugin::Input
   BufferError = Fluent::Plugin::Buffer::BufferOverflowError
   BufferChunkOverflowError = Fluent::Plugin::Buffer::BufferChunkOverflowError
 
+  # How long shutdown waits for the consumer thread to emit the records that it has
+  SHUTDOWN_WAIT_SECONDS = 10
+
   def initialize
     super
 
@@ -191,7 +194,7 @@ class Fluent::Plugin::RdKafkaGroupInput < Fluent::Plugin::Input
 
     @consumer = setup_consumer
 
-    thread_create(:in_rdkafka_group, &method(:run))
+    @thread = thread_create(:in_rdkafka_group, &method(:run))
   end
 
   def shutdown
@@ -200,6 +203,11 @@ class Fluent::Plugin::RdKafkaGroupInput < Fluent::Plugin::Input
     # If the problem happens, we will add a guard for consumer.
     consumer = @consumer
     @consumer = nil
+    # Let the thread emit the records that it has while the router is still there.
+    # Their offsets are committed anyway, at the latest when the consumer is closed.
+    unless @thread.join(SHUTDOWN_WAIT_SECONDS)
+      log.warn "The consumer thread did not stop in #{SHUTDOWN_WAIT_SECONDS} seconds. Records that it has not emitted yet may be lost"
+    end
     consumer.close
 
     super
