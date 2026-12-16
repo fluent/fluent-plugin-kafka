@@ -170,6 +170,50 @@ module EmitOneByOneTestHelper
     end
   end
 
+  # Like an output whose buffer is full once, fails the first stream with BufferOverflowError
+  class OverflowOnceOutput < RecordOutput
+    def emit_events(tag, es)
+      unless @overflowed
+        @overflowed = true
+        raise Fluent::Plugin::Buffer::BufferOverflowError, "buffer space has too many data"
+      end
+      super
+    end
+  end
+
+  # Like an output whose buffer is full once, after a filter took the field "key" from the first record
+  class KeyTakingOverflowOnceOutput < RecordOutput
+    def emit_events(tag, es)
+      unless @overflowed
+        @overflowed = true
+        es.each { |_time, record| record.delete('key'); break }
+        raise Fluent::Plugin::Buffer::BufferOverflowError, "buffer space has too many data"
+      end
+      super
+    end
+  end
+
+  # Makes the parser of the input give no record when it parses the message at offset 1 the second time, as on a timeout
+  def fail_second_parse_of_second_message(input)
+    parser_proc = input.instance_variable_get(:@parser_proc)
+    parses = 0
+    input.instance_variable_set(:@parser_proc, Proc.new { |msg, &block|
+      if msg.offset == 1 && (parses += 1) == 2
+        block.call(nil, nil)
+      else
+        parser_proc.call(msg, &block)
+      end
+    })
+  end
+
+  def keyed_payloads
+    (1..3).map { |i| {'id' => i, 'time' => 1700000000 + i}.to_json }
+  end
+
+  def keyed_records
+    (1..3).map { |i| {'id' => i, 'time' => 1700000000 + i, 'key' => "k#{i}"} }
+  end
+
   # Returns a router to output through filter_parser, which removes the field "log" from the records in place
   def create_parser_filter_router(output)
     filter = Fluent::Test::Driver::Filter.new(Fluent::Plugin::ParserFilter).configure(%[
