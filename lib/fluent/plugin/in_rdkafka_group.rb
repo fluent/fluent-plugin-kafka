@@ -76,11 +76,22 @@ class Fluent::Plugin::RdKafkaGroupInput < Fluent::Plugin::Input
   BufferError = Fluent::Plugin::Buffer::BufferOverflowError
   BufferChunkOverflowError = Fluent::Plugin::Buffer::BufferChunkOverflowError
 
+  # How long shutdown waits for the consumer thread to emit the records that it has
+  SHUTDOWN_WAIT_SECONDS = 10
+  # How long the consumer thread waits before it retries a full buffer while the outputs flush at shutdown
+  SHUTDOWN_RETRY_WAIT_SECONDS = 0.5
+
   def initialize
     super
 
     @time_parser = nil
     @retry_count = 1
+    # The consumer thread pushes to this queue when shutdown does not have to wait for it any more
+    @thread_released = Queue.new
+    # start sets a queue that after_shutdown closes, when the outputs have flushed
+    @outputs_flushed = nil
+    @waiting_for_flush = false
+    @retried_after_flush = false
   end
 
   def _config_to_array(config)
@@ -189,9 +200,10 @@ class Fluent::Plugin::RdKafkaGroupInput < Fluent::Plugin::Input
   def start
     super
 
+    @outputs_flushed = Queue.new
     @consumer = setup_consumer
 
-    thread_create(:in_rdkafka_group, &method(:run))
+    @thread = thread_create(:in_rdkafka_group, &method(:run))
   end
 
   def shutdown
@@ -200,7 +212,25 @@ class Fluent::Plugin::RdKafkaGroupInput < Fluent::Plugin::Input
     # If the problem happens, we will add a guard for consumer.
     consumer = @consumer
     @consumer = nil
-    consumer.close
+    # Let the thread emit the records that it has, so that the outputs flush them when they stop.
+    # Their offsets are committed anyway, at the latest when the consumer is closed.
+    # The outputs flush only after this method has returned. So it does not wait for a batch
+    # that needs that flush to get room in the buffer: that batch is retried while they flush.
+    if @thread && !@thread_released.pop(timeout: SHUTDOWN_WAIT_SECONDS)
+      log.warn "The consumer thread did not stop in #{SHUTDOWN_WAIT_SECONDS} seconds. Records that it has not emitted yet may be lost"
+    end
+    # reconnect_consumer may have closed the consumer already
+    consumer.close if consumer
+
+    super
+  end
+
+  def after_shutdown
+    # The outputs have flushed. Let the batch that waits for room be retried while the router is still there.
+    @outputs_flushed.close if @outputs_flushed
+    if @waiting_for_flush && !@thread.join(SHUTDOWN_WAIT_SECONDS)
+      log.warn "The consumer thread did not stop in #{SHUTDOWN_WAIT_SECONDS} seconds after the outputs flushed. Records that it has not emitted yet may be lost"
+    end
 
     super
   end
@@ -227,9 +257,13 @@ class Fluent::Plugin::RdKafkaGroupInput < Fluent::Plugin::Input
     if consumer
       consumer.close
     end
+    # Fluentd is stopping. shutdown waits for this thread, and nothing would use another consumer.
+    return unless thread_current_running?
     log.warn "Could not connect to broker. retry_time:#{@retry_count}. Next retry will be in #{@retry_wait_seconds} seconds"
     @retry_count = @retry_count + 1
     sleep @retry_wait_seconds
+    # stop of Fluentd wakes this sleep up
+    return unless thread_current_running?
     @consumer = setup_consumer
     log.warn "Re-starting consumer #{Time.now.to_s}"
     @retry_count = 0
@@ -357,6 +391,8 @@ class Fluent::Plugin::RdKafkaGroupInput < Fluent::Plugin::Input
   rescue => e
     log.error "unexpected error during consumer object access", :error => e.to_s
     log.error_backtrace
+  ensure
+    @thread_released << true
   end
 
   def add_message_fields(record, msg)
@@ -385,7 +421,12 @@ class Fluent::Plugin::RdKafkaGroupInput < Fluent::Plugin::Input
     rescue BufferChunkOverflowError => e
       log.warn "Skipped records larger than the buffer chunk limit size", :tag => tag, :error => e.to_s
     rescue BufferError
-      raise ForShutdown if @consumer.nil?
+      if @consumer.nil? || stopped?
+        # Fluentd is stopping. The outputs flush once the inputs have shut down, and that may make room.
+        raise ForShutdown unless wait_for_outputs_flush
+        events = rebuild_events(events)
+        retry
+      end
 
       if @retry_emit_limit
         raise RuntimeError, "Exceeds retry_emit_limit" unless retries < @retry_emit_limit
@@ -412,6 +453,22 @@ class Fluent::Plugin::RdKafkaGroupInput < Fluent::Plugin::Input
         log.warn "Skipped a record that could not be emitted from #{msg.topic}/#{msg.partition}", :tag => tag, :offset => msg.offset, :error => e
       end
     end
+  end
+
+  # Lets shutdown return, so that the outputs flush, and waits for the next retry of a full buffer.
+  # The retries go on while the outputs flush, so that the records are in the buffer before that flush ends.
+  # The last one comes when after_shutdown says that the outputs are done.
+  # Returns false after that last retry, or when Fluentd has not started this plugin.
+  def wait_for_outputs_flush
+    return false if @outputs_flushed.nil? || @retried_after_flush
+
+    unless @waiting_for_flush
+      @waiting_for_flush = true
+      @thread_released << true
+    end
+    @outputs_flushed.pop(timeout: SHUTDOWN_RETRY_WAIT_SECONDS)
+    @retried_after_flush = @outputs_flushed.closed?
+    true
   end
 
   # Filters and outputs may change a record in place, even when the emit fails.
