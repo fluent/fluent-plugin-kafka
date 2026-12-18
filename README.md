@@ -310,7 +310,7 @@ ruby-kafka's log is routed to fluentd log so you can see ruby-kafka's log in flu
 Supports following ruby-kafka's producer options.
 
 - max_send_retries - default: 2 - Number of times to retry sending of messages to a leader.
-- required_acks - default: -1 - The number of acks required per request. If you need flush performance, set lower value, e.g. 1, 2.
+- required_acks - default: -1 - Use `-1` to wait for all in-sync replicas, `1` to wait only for the partition leader to write the records, or `0` to send without waiting for a broker acknowledgment. With `0`, a broker can reject a record without Fluentd retrying it. For the Java producer’s `acks=all`, write `required_acks -1`, not `required_acks all`: unless `strict_config_value` is enabled, Fluentd reads `all` as `0` without an error. `idempotent true` requires `-1`.
 - ack_timeout - default: nil - How long the producer waits for acks. The unit is seconds.
 - compression_codec - default: nil - The codec the producer uses to compress messages.
 - max_send_limit_bytes - default: nil - Max byte size of one record after formatting. A larger record is dropped with a warning, and the other records in the chunk are sent. For example, if you set 1000000, a record larger than 1000000 bytes is dropped. This does not limit the size of a record batch, so it does not prevent MessageSizeTooLarge by itself. See [FAQ](#why-does-fluentd-fail-with-kafkamessagesizetoolarge-or-msg_size_too_large).
@@ -493,7 +493,7 @@ Support of fluentd v0.12 has ended. `kafka_buffered` will be an alias of `kafka2
 `kafka_buffered` supports the following `ruby-kafka` parameters:
 
 - max_send_retries - default: 2 - Number of times to retry sending of messages to a leader.
-- required_acks - default: -1 - The number of acks required per request. If you need flush performance, set lower value, e.g. 1, 2.
+- required_acks - default: -1 - Use `-1` to wait for all in-sync replicas, `1` to wait only for the partition leader to write the records, or `0` to send without waiting for a broker acknowledgment. With `0`, a broker can reject a record without Fluentd retrying it. For the Java producer’s `acks=all`, write `required_acks -1`, not `required_acks all`: unless `strict_config_value` is enabled, Fluentd reads `all` as `0` without an error. `idempotent true` requires `-1`.
 - ack_timeout - default: nil - How long the producer waits for acks. The unit is seconds.
 - compression_codec - default: nil - The codec the producer uses to compress messages.
 - max_send_limit_bytes - default: nil - Max byte size of one record after formatting. A larger record is dropped with a warning, and the other records in the chunk are sent. For example, if you set 1000000, a record larger than 1000000 bytes is dropped. This does not limit the size of a record batch, so it does not prevent MessageSizeTooLarge by itself. See [FAQ](#why-does-fluentd-fail-with-kafkamessagesizetoolarge-or-msg_size_too_large).
