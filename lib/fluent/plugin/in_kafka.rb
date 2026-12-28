@@ -210,7 +210,7 @@ class Fluent::KafkaInput < Fluent::Input
   end
 
   def add_offset_in_hash(hash, te, offset)
-    hash['kafka_topic'.freeze] = te.topic
+    hash['kafka_topic'.freeze] = te.topic.dup
     hash['kafka_partition'.freeze] = te.partition
     hash['kafka_offset'.freeze] = offset
   end

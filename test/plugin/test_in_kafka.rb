@@ -824,14 +824,40 @@ class KafkaInputTest < Test::Unit::TestCase
         add_offset_in_record true
         topics #{TOPIC_NAME}
       ]).instance
-      messages = ['return', 'yield twice'].each_with_index.map { |v, i| FakeMessage.new(v, nil, i, Time.now) }
+      messages = ['return', 'yield twice', 'return array'].each_with_index.map { |v, i| FakeMessage.new(v, nil, i, Time.now) }
       router = FakeRouter.new
+      warnings = []
+      stub($log).warn { |message, options| warnings << [message, options[:offset]] }
       create_topic_watcher(messages, router, tag_source: :topic, parser: input.instance_variable_get(:@parser_proc)).consume
 
       expected = [['returned', 0], ['first', 1], ['second', 1]].map do |message, offset|
         {'message' => message, 'kafka_topic' => TOPIC_NAME, 'kafka_partition' => 0, 'kafka_offset' => offset}
       end
       assert_equal([[TOPIC_NAME, expected]], router.emitted)
+      assert_equal([["skipped data that was not parsed into a record in #{TOPIC_NAME}/0", 2]], warnings)
+    end
+
+    data("regexp" => "format regexp\nexpression /^(?<message>.*)$/", "text" => "format text")
+    def test_add_offset_in_record_copies_topic_for_each_event(parser_conf)
+      input = create_driver(%[
+        @type kafka
+        brokers localhost:9092
+        #{parser_conf}
+        topics #{TOPIC_NAME}
+        add_offset_in_record true
+      ]).instance
+      messages = ['one', 'two'].each_with_index.map { |v, i| FakeMessage.new(v, nil, i, Time.now) }
+      router = FakeRouter.new
+      watcher = create_topic_watcher(messages, router, tag_source: :topic,
+                                     parser: input.instance_variable_get(:@parser_proc))
+      watcher.consume
+
+      first, second = router.emitted.first.last.map { |record| record['kafka_topic'] }
+      fetch_topic = watcher.instance_variable_get(:@fetch_args)[:topic]
+      assert_equal([TOPIC_NAME, TOPIC_NAME], [first, second])
+      assert_not_same(first, second)
+      assert_not_same(fetch_topic, first)
+      assert_not_same(fetch_topic, second)
     end
 
     def test_add_offset_in_record_is_disabled_by_default_for_custom_parsers
