@@ -796,6 +796,52 @@ class KafkaInputTest < Test::Unit::TestCase
       assert_equal([["skipped data that was not parsed into a record in #{TOPIC_NAME}/0", 2]], warnings)
     end
 
+    def test_add_offset_in_record_with_regexp_parser
+      input = create_driver(%[
+        @type kafka
+        brokers localhost:9092
+        format regexp
+        expression /^(?<message>hello)$/
+        add_offset_in_record true
+        topics #{TOPIC_NAME}
+      ]).instance
+      messages = ['hello', 'not matched'].each_with_index.map { |v, i| FakeMessage.new(v, nil, i + 5, Time.now) }
+      router = FakeRouter.new
+      warnings = []
+      stub($log).warn { |message, options| warnings << [message, options[:offset]] }
+      create_topic_watcher(messages, router, tag_source: :topic, parser: input.instance_variable_get(:@parser_proc)).consume
+
+      assert_equal([[TOPIC_NAME, [{'message' => 'hello', 'kafka_topic' => TOPIC_NAME,
+                                   'kafka_partition' => 0, 'kafka_offset' => 5}]]], router.emitted)
+      assert_equal([["skipped data that was not parsed into a record in #{TOPIC_NAME}/0", 6]], warnings)
+    end
+
+    def test_add_offset_in_record_with_returned_and_yielded_records
+      input = create_driver(%[
+        @type kafka
+        brokers localhost:9092
+        format fake
+        add_offset_in_record true
+        topics #{TOPIC_NAME}
+      ]).instance
+      messages = ['return', 'yield twice'].each_with_index.map { |v, i| FakeMessage.new(v, nil, i, Time.now) }
+      router = FakeRouter.new
+      create_topic_watcher(messages, router, tag_source: :topic, parser: input.instance_variable_get(:@parser_proc)).consume
+
+      expected = [['returned', 0], ['first', 1], ['second', 1]].map do |message, offset|
+        {'message' => message, 'kafka_topic' => TOPIC_NAME, 'kafka_partition' => 0, 'kafka_offset' => offset}
+      end
+      assert_equal([[TOPIC_NAME, expected]], router.emitted)
+    end
+
+    def test_add_offset_in_record_is_disabled_by_default_for_custom_parsers
+      messages = [FakeMessage.new('return', nil, 9, Time.now)]
+      router = FakeRouter.new
+      create_topic_watcher(messages, router, tag_source: :topic, parser: fake_parser).consume
+
+      assert_equal([[TOPIC_NAME, [{'message' => 'returned'}]]], router.emitted)
+    end
+
     def test_consume_copies_key_for_each_event
       router = FakeRouter.new
       create_topic_watcher([FakeMessage.new('yield twice', 'key'.b, 0, Time.now)], router,

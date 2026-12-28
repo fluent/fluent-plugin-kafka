@@ -196,11 +196,15 @@ class Fluent::KafkaInput < Fluent::Input
         yielded = false
         record = @custom_parser.parse(as_utf8(msg.value)) { |time, r|
           yielded = true
+          add_offset_in_hash(r, te, msg.offset) if @add_offset_in_record && r.is_a?(Hash)
           block.call(time, r)
           r
         }
         # Some custom parsers return the record and do not call the block.
-        block.call(nil, record.is_a?(Hash) ? record : nil) unless yielded || record.nil?
+        unless yielded || record.nil?
+          add_offset_in_hash(record, te, msg.offset) if @add_offset_in_record && record.is_a?(Hash)
+          block.call(nil, record.is_a?(Hash) ? record : nil)
+        end
       }
     end
   end

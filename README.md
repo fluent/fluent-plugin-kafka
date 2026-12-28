@@ -82,6 +82,7 @@ Consume events by single consumer.
       topics <listening topics(separate with comma',')>
       format <input text type (text|json|ltsv|msgpack)> :default => json
       message_key <key (Optional, for text format only, default is message)>
+      add_offset_in_record <If true, add Kafka topic, partition and offset to parsed records> :default => false
       add_prefix <tag prefix (Optional)>
       add_suffix <tag suffix (Optional)>
       emit_one_by_one_on_unrecoverable_error <If true, emit the records of an event stream that fails with an unrecoverable error one by one, and skip only the ones that fail> :default => false
@@ -118,6 +119,8 @@ Supports a start of processing from the assigned offset for specific topics.
 See also [ruby-kafka README](https://github.com/zendesk/ruby-kafka#consuming-messages-from-kafka) for more detailed documentation about ruby-kafka.
 
 Consuming topic name is used for event tag. So when the target topic name is `app_event`, the tag is `app_event`. If you want to modify tag, use `add_prefix` or `add_suffix` parameters. With `add_prefix kafka`, the tag is `kafka.app_event`.
+
+With `add_offset_in_record true`, the input adds `kafka_topic`, `kafka_partition` and `kafka_offset` to each parsed record. This also works with parser plugins such as `regexp`. Records that a parser does not produce are skipped as usual.
 
 When emitting records fails with an error that would come back if they were fetched again, such as an output that cannot format a record (`TypeError` or `JSON::GeneratorError`), the plugin skips the records with a warning and moves on. These are the errors that Fluentd does not retry on flush, and `JSON::NestingError`. By default, it skips all the records that were emitted together: the records of the fetched batch, or with `tag_source record`, the records of the batch that have the same tag. With `emit_one_by_one_on_unrecoverable_error true`, it emits these records again one by one, built again from their Kafka messages, and skips only the records that fail, with a warning for each that shows its offset. Some records can then reach an output twice. An output that wrote some of the records before the error, such as a non-buffered output or a store of `copy`, gets them again. If another error, such as a full buffer, stops the plugin while it emits the records one by one, the offset is kept, so the next fetch emits the records before that error again. With `<label @ERROR>`, Fluentd sends the records to that label instead, so nothing is skipped and this parameter has no effect.
 
