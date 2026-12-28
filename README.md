@@ -634,6 +634,9 @@ As in `kafka2`, `message_key_key` and `partition_key` accept the record_accessor
 
 If you use v0.12, use `rdkafka` instead.
 
+For `rdkafka`, set `output_include_time` to `true` to add the event time to the record as Unix seconds.
+Set `time_format` to a `strftime` format such as `%Y-%m-%d` to write a formatted string instead.
+
     <match kafka.**>
       @type rdkafka
 

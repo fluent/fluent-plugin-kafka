@@ -42,6 +42,23 @@ class RdkafkaOutputTest < Test::Unit::TestCase
     assert_equal ["hello\tinfo"], producer.produced.collect { |message| message[:payload] }
   end
 
+  def test_output_include_time_uses_time_format
+    time = Time.local(2023, 11, 14, 12).to_i
+    producer = write_records([{"message" => "hello"}],
+                             {"output_data_type" => "json", "output_include_time" => "true", "time_format" => "%Y-%m-%d"},
+                             time)
+
+    assert_equal "2023-11-14", JSON.parse(producer.produced.first[:payload])["time"]
+  end
+
+  def test_output_include_time_without_time_format
+    producer = write_records([{"message" => "hello"}],
+                             {"output_data_type" => "json", "output_include_time" => "true"},
+                             1_700_000_000)
+
+    assert_equal 1_700_000_000, JSON.parse(producer.produced.first[:payload])["time"]
+  end
+
   def test_configure_ssl_ca_cert
     d = create_driver(base_config("ssl_ca_cert" => "/path/to/ca_cert.pem"))
 
@@ -142,13 +159,13 @@ class RdkafkaOutputTest < Test::Unit::TestCase
     end
   end
 
-  def write_records(records, params = {})
+  def write_records(records, params = {}, time = event_time)
     d = create_driver(base_config({"default_topic" => "kitagawakeiko"}.merge(params)))
     producer = DummyProducer.new
     stub(d.instance).get_producer { producer }
     metadata = Fluent::Plugin::Buffer::Metadata.new(nil, nil, {key: 'test'})
     chunk = Fluent::Plugin::Buffer::MemoryChunk.new(metadata)
-    chunk.append(records.map { |record| [event_time, record].to_msgpack })
+    chunk.append(records.map { |record| [time, record].to_msgpack })
     d.instance.write(chunk)
     producer
   end

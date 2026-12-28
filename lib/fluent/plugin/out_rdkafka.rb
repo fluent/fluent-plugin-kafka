@@ -27,6 +27,7 @@ Supported format: (json|ltsv|msgpack|attr:<record name>|<formatter name>)
 DESC
   config_param :output_include_tag, :bool, :default => false
   config_param :output_include_time, :bool, :default => false
+  config_param :time_format, :string, :default => nil
   config_param :exclude_partition, :bool, :default => false,
                :desc => <<-DESC
 Set true to remove partition from data
