@@ -28,6 +28,9 @@ DESC
   config_param :output_include_tag, :bool, :default => false
   config_param :output_include_time, :bool, :default => false
   config_param :time_format, :string, :default => nil
+  config_param :localtime, :bool, :default => true
+  config_param :utc, :bool, :default => false
+  config_param :timezone, :string, :default => nil
   config_param :exclude_partition, :bool, :default => false,
                :desc => <<-DESC
 Set true to remove partition from data
@@ -110,6 +113,12 @@ DESC
     config = build_config
     @rdkafka = Rdkafka::Config.new(config)
     @formatter_proc = setup_formatter(conf)
+
+    if @output_include_time && @time_format
+      Fluent::Timezone.validate!(@timezone) if @timezone
+      use_local_time = @localtime && !@utc && @timezone.nil?
+      @record_time_formatter = Fluent::TimeFormatter.new(@time_format, use_local_time, @timezone)
+    end
   end
 
   def build_config
@@ -255,11 +264,7 @@ DESC
       chunk.msgpack_each { |time, record|
         begin
           if @output_include_time
-            if @time_format
-              record['time'.freeze] = Time.at(time).strftime(@time_format)
-            else
-              record['time'.freeze] = time
-            end
+            record['time'.freeze] = @record_time_formatter ? @record_time_formatter.format_nocache(time) : time
           end
 
           record['tag'] = tag if @output_include_tag

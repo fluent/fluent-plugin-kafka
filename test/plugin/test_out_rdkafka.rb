@@ -42,21 +42,47 @@ class RdkafkaOutputTest < Test::Unit::TestCase
     assert_equal ["hello\tinfo"], producer.produced.collect { |message| message[:payload] }
   end
 
-  def test_output_include_time_uses_time_format
-    time = Time.local(2023, 11, 14, 12).to_i
-    producer = write_records([{"message" => "hello"}],
-                             {"output_data_type" => "json", "output_include_time" => "true", "time_format" => "%Y-%m-%d"},
-                             time)
-
-    assert_equal "2023-11-14", JSON.parse(producer.produced.first[:payload])["time"]
+  data("utc" => [{"utc" => "true"}, "%Y-%m-%dT%H:%M:%SZ", "2023-11-14T22:13:20Z"],
+       "localtime false" => [{"localtime" => "false"}, "%Y-%m-%dT%H:%M:%S%z", "2023-11-14T22:13:20+0000"],
+       "timezone" => [{"timezone" => "-05:00"}, "%Y-%m-%dT%H:%M:%S%z", "2023-11-14T17:13:20-0500"],
+       "local default" => [{}, "%Y-%m-%dT%H:%M:%S%z", "2023-11-15T07:13:20+0900"])
+  def test_output_include_time_zone(data)
+    options, format, expected = data
+    with_timezone("Asia/Tokyo") do
+      ["json", "out_file"].each do |type|
+        params = {"output_data_type" => type, "output_include_time" => "true", "time_format" => format}
+        producer = write_records([{"message" => "hello"}], params.merge(options), 1_700_000_000)
+        payload = producer.produced.first[:payload]
+        if type == "out_file"
+          timestamp, _, payload = payload.split("\t", 3)
+          assert_equal expected, timestamp
+        end
+        assert_equal expected, JSON.parse(payload)["time"], type
+      end
+    end
   end
 
-  def test_output_include_time_without_time_format
-    producer = write_records([{"message" => "hello"}],
-                             {"output_data_type" => "json", "output_include_time" => "true"},
-                             1_700_000_000)
+  data("json" => "json", "out_file" => "out_file")
+  def test_output_include_time_without_time_format(type)
+    with_timezone("Asia/Tokyo") do
+      producer = write_records([{"message" => "hello"}],
+                               {"output_data_type" => type, "output_include_time" => "true", "utc" => "true"},
+                               1_700_000_000)
+      payload = producer.produced.first[:payload]
+      assert_equal 1_700_000_000, JSON.parse(payload.split("\t").last)["time"]
+    end
+  end
 
-    assert_equal 1_700_000_000, JSON.parse(producer.produced.first[:payload])["time"]
+  def test_output_include_time_preserves_subseconds
+    times = [123, 456].map { |ms| Fluent::EventTime.new(1_700_000_000, ms * 1_000_000) }
+    params = {"output_data_type" => "json", "output_include_time" => "true", "time_format" => "%S.%3L"}
+    producer = write_events(times.map { |time| [time, {"message" => "hello"}] }, params)
+    assert_equal ["20.123", "20.456"], producer.produced.map { |message| JSON.parse(message[:payload])["time"] }
+  end
+
+  def test_output_include_time_rejects_invalid_timezone
+    params = {"output_include_time" => "true", "time_format" => "%Y", "timezone" => "Invalid/Zone"}
+    assert_raise(Fluent::ConfigError) { create_driver(base_config(params)) }
   end
 
   def test_configure_ssl_ca_cert
@@ -160,12 +186,18 @@ class RdkafkaOutputTest < Test::Unit::TestCase
   end
 
   def write_records(records, params = {}, time = event_time)
+    write_events(records.map { |record| [time, record] }, params)
+  end
+
+  def write_events(events, params)
     d = create_driver(base_config({"default_topic" => "kitagawakeiko"}.merge(params)))
     producer = DummyProducer.new
     stub(d.instance).get_producer { producer }
     metadata = Fluent::Plugin::Buffer::Metadata.new(nil, nil, {key: 'test'})
     chunk = Fluent::Plugin::Buffer::MemoryChunk.new(metadata)
-    chunk.append(records.map { |record| [time, record].to_msgpack })
+    packer = Fluent::MessagePackFactory.msgpack_packer
+    events.each { |event| packer.write(event) }
+    chunk.append([packer.to_s])
     d.instance.write(chunk)
     producer
   end
