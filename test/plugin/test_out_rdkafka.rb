@@ -80,6 +80,38 @@ class RdkafkaOutputTest < Test::Unit::TestCase
     assert_equal ["20.123", "20.456"], producer.produced.map { |message| JSON.parse(message[:payload])["time"] }
   end
 
+  data("float" => ["UTC", {"timezone" => "+09:00"}, "%Y-%m-%dT%H:%M:%S.%L%z",
+                   [1_700_000_000.5], ["2023-11-15T07:13:20.500+0900"]],
+       "daylight saving time" => ["Asia/Tokyo", {"timezone" => "America/New_York"}, "%Y-%m-%dT%H:%M:%S%z",
+                                  [1_699_162_200], ["2023-11-05T01:30:00-0400"]],
+       "repeated hour" => ["UTC", {"timezone" => "America/New_York"}, "%H:%M %Z",
+                           [1_699_162_200, 1_699_165_800], ["01:30 EDT", "01:30 EST"]],
+       "before 1969" => ["UTC", {"utc" => "true"}, "%Y-%m-%d", [-315_619_200], ["1960-01-01"]])
+  def test_output_include_time_formats_event_times(data)
+    zone, options, format, times, expected = data
+    with_timezone(zone) do
+      params = {"output_data_type" => "json", "output_include_time" => "true", "time_format" => format}
+      events = times.map { |time| [time, {"message" => "hello"}] }
+      producer = write_events(events, params.merge(options))
+      assert_equal expected, producer.produced.map { |message| JSON.parse(message[:payload])["time"] }
+    end
+  end
+
+  data("attr" => {"output_data_type" => "attr:message"},
+       "tsv" => {"output_data_type" => "tsv", "keys" => "time,message"},
+       "csv" => {"output_data_type" => "csv", "fields" => "time,message"},
+       "ltsv" => {"output_data_type" => "ltsv"})
+  def test_output_include_time_with_binary_and_utf8_fields(options)
+    params = {"output_include_time" => "true", "utc" => "true", "time_format" => "%Y年%m月%d日"}
+    records = [{"message" => "こんにちは".b}, {"message" => "こんにちは"}]
+    producer = write_records(records, params.merge(options), 1_700_000_000)
+    payloads = producer.produced.map { |message| message[:payload].b }
+    assert_equal 2, payloads.size
+    assert_include payloads.first, "2023年11月14日".b
+    assert_include payloads.first, "こんにちは".b
+    assert_equal payloads.first, payloads.last
+  end
+
   def test_output_include_time_rejects_invalid_timezone
     params = {"output_include_time" => "true", "time_format" => "%Y", "timezone" => "Invalid/Zone"}
     assert_raise(Fluent::ConfigError) { create_driver(base_config(params)) }
