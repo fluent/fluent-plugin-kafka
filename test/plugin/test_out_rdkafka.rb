@@ -1,4 +1,5 @@
 require 'helper'
+require 'fluent/version'
 require 'fluent/test/helpers'
 require 'fluent/test/driver/output'
 require 'open3'
@@ -232,6 +233,25 @@ class RdkafkaOutputTest < Test::Unit::TestCase
     chunk.append([packer.to_s])
     d.instance.write(chunk)
     producer
+  end
+
+  data("text" => "text", "gzip" => "gzip", "zstd" => "zstd")
+  def test_write_chunk_with_buffer_compress(compress)
+    if compress == "zstd"
+      omit_if(Gem::Version.new(Fluent::VERSION) < Gem::Version.new("1.19.0"), "Fluentd v1.19 or later is needed")
+    end
+    conf = config_element('ROOT', '', {"brokers" => "localhost:9092", "default_topic" => "kitagawakeiko"},
+                          [config_element('buffer', '', {"compress" => compress})])
+    d = create_driver(conf)
+    producer = DummyProducer.new
+    stub(d.instance).get_producer { producer }
+    event_stream = Fluent::MultiEventStream.new([event_time] * 2, [{"a" => "b"}, {"a" => "c"}])
+    forwarded = Fluent::CompressedMessagePackEventStream.new(event_stream.to_compressed_msgpack_stream)
+    [event_stream, forwarded].each { |es| d.instance.emit_events('test', es) }
+    d.instance.buffer.enqueue_all
+    d.instance.write(d.instance.buffer.dequeue_chunk)
+
+    assert_equal ['{"a":"b"}', '{"a":"c"}'] * 2, producer.produced.collect { |message| message[:payload] }
   end
 
   def test_write_skips_event_over_max_send_limit_bytes

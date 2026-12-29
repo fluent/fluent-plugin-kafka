@@ -91,6 +91,7 @@ DESC
   include Fluent::KafkaPluginUtil::SSLSettings
   include Fluent::KafkaPluginUtil::SaslSettings
   include Fluent::KafkaPluginUtil::PartitionSettings
+  include Fluent::KafkaPluginUtil::BufferCompression
 
   attr_accessor :output_data_type
   attr_accessor :field_separator
@@ -238,7 +239,7 @@ DESC
   end
 
   def format_stream(tag, es)
-    es.to_msgpack_stream
+    compress_for_buffer(es.to_msgpack_stream)
   end
 
   def shutdown_producers
