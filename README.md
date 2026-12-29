@@ -637,6 +637,10 @@ As in `kafka2`, `message_key_key` and `partition_key` accept the record_accessor
 
 If you use v0.12, use `rdkafka` instead.
 
+With `output_include_time true`, `rdkafka` adds the event time in Unix seconds to the record's `time` field.
+Set `time_format` to a `strftime` pattern such as `%Y-%m-%d` to write a string in the Fluentd process's local time zone.
+Use `utc true` or `localtime false` for UTC, or set `timezone` to a zone such as `-05:00`.
+
     <match kafka.**>
       @type rdkafka
 

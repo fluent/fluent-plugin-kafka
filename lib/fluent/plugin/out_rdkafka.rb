@@ -27,6 +27,10 @@ Supported format: (json|ltsv|msgpack|attr:<record name>|<formatter name>)
 DESC
   config_param :output_include_tag, :bool, :default => false
   config_param :output_include_time, :bool, :default => false
+  config_param :time_format, :string, :default => nil
+  config_param :localtime, :bool, :default => true
+  config_param :utc, :bool, :default => false
+  config_param :timezone, :string, :default => nil
   config_param :exclude_partition, :bool, :default => false,
                :desc => <<-DESC
 Set true to remove partition from data
@@ -109,6 +113,8 @@ DESC
     config = build_config
     @rdkafka = Rdkafka::Config.new(config)
     @formatter_proc = setup_formatter(conf)
+
+    Fluent::Timezone.validate!(@timezone) if @output_include_time && @time_format && @timezone
   end
 
   def build_config
@@ -241,6 +247,27 @@ DESC
     end
   end
 
+  def format_record_time(time)
+    # Convert the instant before formatting so repeated local hours keep their zone and offset.
+    timestamp = Time.at(time).utc
+    if @timezone
+      zone = @timezone.include?('/') ? TZInfo::Timezone.get(@timezone) : Time.zone_offset(@timezone)
+      timestamp = timestamp.getlocal(zone)
+    elsif @localtime && !@utc
+      timestamp = timestamp.getlocal
+    end
+    timestamp.strftime(@time_format)
+  end
+
+  def format_record(tag, time, record)
+    @formatter_proc.call(tag, time, record)
+  rescue Encoding::CompatibilityError
+    # Only retry formatters that join fields without modifying the record.
+    raise unless @output_include_time && @time_format
+    raise unless @custom_attributes || %w[tsv csv ltsv].include?(@output_data_type)
+    @formatter_proc.call(tag, time, record.merge('time' => record['time'].b))
+  end
+
   def write(chunk)
     tag = chunk.key
     def_topic = @default_topic || tag
@@ -254,11 +281,7 @@ DESC
       chunk.msgpack_each { |time, record|
         begin
           if @output_include_time
-            if @time_format
-              record['time'.freeze] = Time.at(time).strftime(@time_format)
-            else
-              record['time'.freeze] = time
-            end
+            record['time'.freeze] = @time_format ? format_record_time(time) : time
           end
 
           record['tag'] = tag if @output_include_tag
@@ -268,7 +291,7 @@ DESC
           partition = coerce_partition(partition) unless partition.nil?
           message_key = message_key.to_s unless message_key.nil?
 
-          record_buf = @formatter_proc.call(tag, time, record)
+          record_buf = format_record(tag, time, record)
           record_buf_bytes = record_buf.bytesize
           if @max_send_limit_bytes && record_buf_bytes > @max_send_limit_bytes
             log.warn "record size exceeds max_send_limit_bytes. Skip event:", :time => time, :record_size => record_buf_bytes
