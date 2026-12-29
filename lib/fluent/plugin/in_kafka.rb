@@ -321,8 +321,8 @@ class Fluent::KafkaInput < Fluent::Input
       @callback.call
     rescue => e
       # TODO log?
-      $log.error e.to_s
-      $log.error_backtrace
+      @log.error e.to_s
+      @log.error_backtrace
     end
 
     def consume
@@ -342,7 +342,7 @@ class Fluent::KafkaInput < Fluent::Input
           if @tag_source == :record
             tag = record[@record_tag_key]
             unless tag.is_a?(String) && !tag.empty?
-              $log.warn "skipped record with invalid tag in #{@topic_entry.topic}/#{@topic_entry.partition}", :key => @record_tag_key, :value => tag, :offset => msg.offset
+              @log.warn "skipped record with invalid tag in #{@topic_entry.topic}/#{@topic_entry.partition}", :key => @record_tag_key, :value => tag, :offset => msg.offset
               next
             end
             tag = @add_prefix + "." + tag if @add_prefix
@@ -358,13 +358,13 @@ class Fluent::KafkaInput < Fluent::Input
           when :record
             record_time = time_from_record(record, parsed_time)
           else
-            $log.fatal "BUG: invalid time_source: #{@time_source}"
+            @log.fatal "BUG: invalid time_source: #{@time_source}"
           end
           add_message_fields(record, msg)
           (events[tag] ||= []) << [record_time, record, msg, index]
         rescue => e
-          $log.warn "parser error in #{@topic_entry.topic}/#{@topic_entry.partition}", :error => e.to_s, :value => msg.value, :offset => msg.offset
-          $log.debug_backtrace
+          @log.warn "parser error in #{@topic_entry.topic}/#{@topic_entry.partition}", :error => e.to_s, :value => msg.value, :offset => msg.offset
+          @log.debug_backtrace
         end
       }
       offset = messages.last.offset + 1
@@ -398,8 +398,8 @@ class Fluent::KafkaInput < Fluent::Input
             yield msg, time, record, index
           }
         rescue => e
-          $log.warn "parser error in #{@topic_entry.topic}/#{@topic_entry.partition}", :error => e.to_s, :value => msg.value, :offset => msg.offset
-          $log.debug_backtrace
+          @log.warn "parser error in #{@topic_entry.topic}/#{@topic_entry.partition}", :error => e.to_s, :value => msg.value, :offset => msg.offset
+          @log.debug_backtrace
         end
       }
     end
@@ -419,13 +419,13 @@ class Fluent::KafkaInput < Fluent::Input
       # Hash keys are frozen copies, and an output may change the tag in place
       @router.emit_stream(tag.dup, es)
     rescue BufferChunkOverflowError => e
-      $log.warn "Skipped records larger than the buffer chunk limit size in #{@topic_entry.topic}/#{@topic_entry.partition}", :tag => tag, :error => e.to_s
+      @log.warn "Skipped records larger than the buffer chunk limit size in #{@topic_entry.topic}/#{@topic_entry.partition}", :tag => tag, :error => e.to_s
     rescue *Fluent::KafkaPluginUtil::EmitErrors::UNRECOVERABLE_ERRORS => e
       # Fetching these records again would fail in the same way and block the partition,
       # for example when the output cannot format a record or the tag has invalid encoding.
       # Other errors, such as a full buffer or an output that is down, may go away. Keep the offset for them.
       if !@emit_one_by_one_on_unrecoverable_error
-        $log.warn "Skipped records that could not be emitted in #{@topic_entry.topic}/#{@topic_entry.partition}", :tag => tag, :error => e
+        @log.warn "Skipped records that could not be emitted in #{@topic_entry.topic}/#{@topic_entry.partition}", :tag => tag, :error => e
       elsif events.size > 1
         # One record is enough to fail the whole stream. Emit the records one by one to skip only the ones that fail.
         # Outputs that wrote some of the records before the error, such as a store of out_copy, get them again.
@@ -436,7 +436,7 @@ class Fluent::KafkaInput < Fluent::Input
         }
       else
         _time, _record, msg = events.first
-        $log.warn "Skipped a record that could not be emitted in #{@topic_entry.topic}/#{@topic_entry.partition}", :tag => tag, :offset => msg.offset, :error => e
+        @log.warn "Skipped a record that could not be emitted in #{@topic_entry.topic}/#{@topic_entry.partition}", :tag => tag, :offset => msg.offset, :error => e
       end
     end
 
