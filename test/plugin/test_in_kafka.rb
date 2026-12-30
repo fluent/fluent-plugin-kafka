@@ -901,6 +901,46 @@ class KafkaInputTest < Test::Unit::TestCase
       assert_equal(expected, warnings.size)
     end
 
+    data("fatal" => ['fatal', 0], "error" => ['error', 1], "info" => ['info', 6])
+    def test_log_level_applies_to_topic_watcher(data)
+      log_level, expected = data
+      input = Fluent::KafkaInput.new
+      input.configure(config_element('source', '', {
+        '@log_level' => log_level,
+        'brokers' => 'localhost:9092',
+        'format' => 'json',
+        'tag_source' => 'record',
+        'time_source' => 'record',
+        'topics' => TOPIC_NAME,
+      }))
+      values = ['not json', '{}', '{"tag":"app","time":"not a number"}', '{"tag":"large"}', '{"tag":"bad"}', '{"tag":"down"}']
+      messages = values.each_with_index.map { |value, i| FakeMessage.new(value, nil, i, Time.now) }
+      kafka = Object.new
+      stub(kafka).fetch_messages { messages }
+      stub(Kafka).new { kafka }
+      errors = {
+        'large' => Fluent::KafkaInput::BufferChunkOverflowError.new('too large'),
+        'bad' => TypeError.new('cannot format'),
+        'down' => IOError.new('output is down'),
+      }
+      router = Object.new
+      stub(router).emit_stream { |tag, _es| raise errors[tag] }
+      stub(input).router { router }
+      input.define_singleton_method(:run) {} # The test calls on_timer by itself.
+      input.start
+      input.instance_variable_get(:@topic_watchers)[0].on_timer
+
+      patterns = [
+        /parser error .* offset=0/,
+        /skipped record with invalid tag .* offset=1/,
+        /parser error .* offset=2/,
+        /Skipped records larger than the buffer chunk limit size .* tag="large"/,
+        /Skipped records that could not be emitted .* tag="bad"/,
+        /\[error\]: output is down/,
+      ]
+      assert_equal(expected, patterns.count { |pattern| $log.out.logs.any?(pattern) })
+    end
+
     data("text" => ["text", "あ", "\xFF"],
          "ltsv" => ["ltsv", "message:あ", "message:\xFF"],
          "custom parser" => ["none", "あ", "\xFF"])
