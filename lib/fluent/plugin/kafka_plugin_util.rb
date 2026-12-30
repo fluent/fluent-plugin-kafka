@@ -63,6 +63,9 @@ module Fluent
       # Fluentd writes the result of format_stream to the chunk as it is, and
       # decompresses the chunk by the compress parameter of the buffer.
       def compress_for_buffer(data)
+        # Fluentd skips an empty result, but a compressed empty stream still has a header
+        return data if data.empty?
+
         case @buffer.respond_to?(:compress) ? @buffer.compress : :text
         when :text
           data

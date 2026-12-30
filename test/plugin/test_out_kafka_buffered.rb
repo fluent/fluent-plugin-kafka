@@ -134,6 +134,8 @@ class KafkaBufferedOutputTest < Test::Unit::TestCase
     stub(d.instance).get_producer { producer }
     event_stream = Fluent::MultiEventStream.new([event_time] * 2, [{"a" => "b"}, {"a" => "c"}])
     forwarded = Fluent::CompressedMessagePackEventStream.new(event_stream.to_compressed_msgpack_stream)
+    d.instance.emit_events('test', Fluent::MultiEventStream.new)
+    assert_empty d.instance.buffer.stage
     [event_stream, forwarded].each { |es| d.instance.emit_events('test', es) }
     d.instance.buffer.enqueue_all
     d.instance.write(d.instance.buffer.dequeue_chunk)
