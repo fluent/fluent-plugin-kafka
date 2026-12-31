@@ -71,6 +71,7 @@ DESC
   include Fluent::KafkaPluginUtil::SSLSettings
   include Fluent::KafkaPluginUtil::SaslSettings
   include Fluent::KafkaPluginUtil::PartitionSettings
+  include Fluent::KafkaPluginUtil::BufferCompression
 
   def initialize
     super
@@ -212,7 +213,7 @@ DESC
   end
 
   def format_stream(tag, es)
-    es.to_msgpack_stream
+    compress_for_buffer(es.to_msgpack_stream)
   end
 
   def setup_formatter(conf)

@@ -57,6 +57,30 @@ module Fluent
       end
     end
 
+    module BufferCompression
+      private
+
+      # Fluentd writes the result of format_stream to the chunk as it is, and
+      # decompresses the chunk by the compress parameter of the buffer.
+      def compress_for_buffer(data)
+        # Fluentd skips an empty result, but a compressed empty stream still has a header
+        return data if data.empty?
+
+        case @buffer.respond_to?(:compress) ? @buffer.compress : :text
+        when :text
+          data
+        when :gzip # Fluentd before v1.19 has no type argument
+          buffer_compressor.compress(data)
+        else
+          buffer_compressor.compress(data, type: @buffer.compress)
+        end
+      end
+
+      def buffer_compressor
+        @buffer_compressor ||= Object.new.extend(Fluent::Plugin::Compressable)
+      end
+    end
+
     module MessageEncoding
       # ruby-kafka and rdkafka return message values, keys and headers as ASCII-8BIT.
       # json 3.x rejects such a String only when it has non-ASCII bytes.
