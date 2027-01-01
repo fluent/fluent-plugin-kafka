@@ -2,6 +2,7 @@ require 'helper'
 require 'fluent/test/driver/input'
 require 'fluent/test/helpers'
 require 'securerandom'
+require 'tmpdir'
 
 class RdkafkaGroupInputTest < Test::Unit::TestCase
   include Fluent::Test::Helpers
@@ -1200,6 +1201,285 @@ class RdkafkaGroupInputTest < Test::Unit::TestCase
 
       assert_equal([['a', 'bad', 'c', 'a', 'bad', 'c'], ['a', 'c']], stores.map(&:written))
       assert_equal(2, calls)
+    end
+  end
+
+  class ShutdownTest < self
+    # A buffered output that keeps the records that it writes
+    class BufferedStoreOutput < Fluent::Plugin::Output
+      Fluent::Plugin.register_output('rdkafka_group_test_buffered_store', self)
+
+      attr_reader :written
+
+      def initialize
+        super
+        @written = []
+      end
+
+      def write(chunk)
+        chunk.each { |_time, record| @written << record }
+      end
+    end
+
+    # Returns the messages once the test lets it start, then nothing
+    class StartedConsumer
+      def initialize(messages, started)
+        @messages = messages
+        @started = started
+      end
+
+      def poll(_timeout)
+        @started.pop if @started
+        @started = nil
+        return @messages.shift unless @messages.empty?
+
+        sleep 0.01
+        nil
+      end
+
+      def close
+      end
+    end
+
+    # Fails every poll, like a subscription to a topic that does not exist
+    class FailingConsumer
+      def initialize(input, polled, wait_for_stop: false)
+        @input = input
+        @polled = polled
+        @wait_for_stop = wait_for_stop
+      end
+
+      def poll(_timeout)
+        @polled << true
+        if @wait_for_stop
+          sleep 0.01 until @input.stopped?
+        end
+        raise Rdkafka::RdkafkaError.new(3)
+      end
+
+      def close
+      end
+    end
+
+    def configure_agent(buffer_conf, source_conf = "")
+      agent = Fluent::Engine.root_agent
+      agent.configure(Fluent::Config.parse(<<~CONF, 'test.conf'))
+        <source>
+          @type rdkafka_group
+          topics #{TOPIC_NAME}
+          kafka_configs {"bootstrap.servers": "localhost:9092", "group.id": "test_group"}
+          #{source_conf}
+          <parse>
+            @type none
+          </parse>
+        </source>
+        #{match_conf(buffer_conf)}
+      CONF
+      agent
+    end
+
+    def match_conf(buffer_conf)
+      <<~CONF
+        <match **>
+          @type rdkafka_group_test_buffered_store
+          #{buffer_conf}
+        </match>
+      CONF
+    end
+
+    # The input gets the messages once started gets a value. Its first sleep before the retry of a full buffer
+    # lasts until Fluentd stops and wakes the thread up. Returns the queue that gets a value for that sleep.
+    def stub_consumer_and_retry_sleep(input, payloads, started)
+      messages = payloads.each_with_index.map { |payload, i|
+        RecordTimeTest::FakeMessage.new(TOPIC_NAME, 0, payload, nil, i, Time.now, {})
+      }
+      stub(input).setup_consumer { StartedConsumer.new(messages, started) }
+      retrying = Queue.new
+      stub(input).sleep { |sec|
+        next Kernel.sleep(sec) if input.stopped?
+        retrying << true
+        Kernel.sleep
+      }
+      retrying
+    end
+
+    # Calls the block before each message is parsed again for a retry
+    def before_rebuild(input, message_count)
+      parser = input.instance_variable_get(:@parser_proc)
+      parses = 0
+      input.instance_variable_set(:@parser_proc, Proc.new { |msg, &block|
+        yield if (parses += 1) > message_count
+        parser.call(msg, &block)
+      })
+    end
+
+    def test_records_waiting_to_retry_full_buffer_are_emitted_when_fluentd_stops
+      agent = configure_agent(<<~CONF)
+        <buffer tag>
+          @type memory
+          chunk_limit_size 1k
+          total_limit_size 1k
+          flush_mode interval
+          flush_interval 60s
+          flush_thread_burst_interval 0.01
+          flush_at_shutdown true
+        </buffer>
+      CONF
+      input = agent.inputs.first
+      output = agent.outputs.first
+
+      payloads = %w[a b c]
+      started = Queue.new
+      retrying = stub_consumer_and_retry_sleep(input, payloads, started)
+      # Like the rebuild of a large batch, take a while to build the records again before the retry
+      before_rebuild(input, payloads.size) { sleep 0.2 }
+
+      agent.start
+      begin
+        # Two staged chunks fill the buffer, so that the batch fails with BufferOverflowError.
+        # No chunk is queued, so the flush thread cannot make room before force_flush.
+        %w[fill1 fill2].each { |tag| output.emit_events(tag, Fluent::OneEventStream.new(Fluent::Engine.now, {'fill' => 'x' * 600})) }
+        assert_false output.buffer.storable?
+
+        started << true
+        assert_true retrying.pop(timeout: 10)
+        # The buffer has room again, and Fluentd stops while the input waits to retry
+        output.force_flush
+        timeout_at = Fluent::Clock.now + 10
+        sleep 0.01 until output.buffer.storable? || Fluent::Clock.now > timeout_at
+        assert_true output.buffer.storable?
+      ensure
+        started.close
+        agent.shutdown
+      end
+
+      assert_equal(payloads, output.written.filter_map { |record| record['message'] })
+    end
+
+    def test_records_that_need_the_flush_at_shutdown_to_get_room_are_kept
+      Dir.mktmpdir do |dir|
+        buffer_conf = <<~CONF
+          <buffer time>
+            @type file
+            path #{dir}/buffer
+            timekey 1h
+            chunk_limit_size 1k
+            total_limit_size 1k
+            flush_thread_burst_interval 0.01
+            flush_at_shutdown true
+          </buffer>
+        CONF
+        agent = configure_agent(buffer_conf)
+        input = agent.inputs.first
+        output = agent.outputs.first
+
+        payloads = %w[a b c]
+        started = Queue.new
+        retrying = stub_consumer_and_retry_sleep(input, payloads, started)
+        # The retry after shutdown comes once the outputs have made room
+        before_rebuild(input, payloads.size) do
+          timeout_at = Fluent::Clock.now + 5
+          sleep 0.01 until !input.shutdown? || output.buffer.storable? || Fluent::Clock.now > timeout_at
+        end
+
+        agent.start
+        begin
+          # The staged chunks of this hour and of the next one fill the buffer.
+          # Their time has not come, so nothing makes room before the flush at shutdown.
+          now = Fluent::Engine.now
+          [now, now + 3600].each { |time| output.emit_events('fill', Fluent::OneEventStream.new(time, {'fill' => 'x' * 600})) }
+          assert_false output.buffer.storable?
+
+          started << true
+          assert_true retrying.pop(timeout: 10)
+        ensure
+          started.close
+          agent.shutdown
+        end
+        assert_true input.shutdown?
+        written = output.written
+
+        # The records that the flush at shutdown did not write are in the file buffer for the next start
+        Fluent::Test.setup
+        agent = Fluent::Engine.root_agent
+        agent.configure(Fluent::Config.parse(match_conf(buffer_conf), 'test.conf'))
+        agent.start
+        agent.shutdown
+        written += agent.outputs.first.written
+
+        assert_equal(payloads, written.filter_map { |record| record['message'] })
+      end
+    end
+
+    data("the buffer is still full before shutdown starts" => 0,
+         "the buffer is still full while shutdown waits" => 0.2)
+    def test_full_buffer_is_retried_once_after_shutdown_returns(rebuild_seconds)
+      agent = configure_agent(<<~CONF)
+        <buffer tag>
+          @type memory
+          flush_mode interval
+          flush_interval 60s
+        </buffer>
+      CONF
+      input = agent.inputs.first
+      output = agent.outputs.first
+
+      started = Queue.new
+      retrying = stub_consumer_and_retry_sleep(input, %w[a], started)
+      before_rebuild(input, 1) { sleep rebuild_seconds }
+
+      agent.start
+      begin
+        # The flush at shutdown takes long enough for more than one retry
+        stub.proxy(output).before_shutdown { sleep 1.2 }
+        # Nothing makes room in this buffer. Note for each emit whether the input has shut down.
+        emits = []
+        stub(output).emit_events { |_tag, _es|
+          emits << input.shutdown?
+          raise Fluent::Plugin::Buffer::BufferOverflowError, "buffer space has too many data"
+        }
+        started << true
+        assert_true retrying.pop(timeout: 10)
+      ensure
+        started.close
+        agent.shutdown
+      end
+
+      # The first emit, the retry that shutdown waits for, and the one after it
+      assert_equal([false, false, true], emits)
+    end
+
+    data("the thread sleeps before it connects again" => false,
+         "an error while Fluentd stops" => true)
+    def test_shutdown_does_not_wait_for_reconnect(wait_for_stop)
+      agent = configure_agent("", "retry_wait_seconds 30")
+      input = agent.inputs.first
+
+      polled = Queue.new
+      consumers = []
+      stub(input).setup_consumer {
+        consumers << FailingConsumer.new(input, polled, wait_for_stop: wait_for_stop)
+        consumers.last
+      }
+      reconnecting = Queue.new
+      stub(input).sleep { |sec|
+        reconnecting << sec
+        Kernel.sleep(sec)
+      }
+
+      agent.start
+      begin
+        assert_true polled.pop(timeout: 10)
+        assert_equal 30, reconnecting.pop(timeout: 10) unless wait_for_stop
+      ensure
+        stopping_at = Fluent::Clock.now
+        agent.shutdown
+        elapsed = Fluent::Clock.now - stopping_at
+      end
+
+      assert_operator(elapsed, :<, 5)
+      assert_true input.shutdown?
+      assert_equal 1, consumers.size
     end
   end
 

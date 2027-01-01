@@ -76,11 +76,19 @@ class Fluent::Plugin::RdKafkaGroupInput < Fluent::Plugin::Input
   BufferError = Fluent::Plugin::Buffer::BufferOverflowError
   BufferChunkOverflowError = Fluent::Plugin::Buffer::BufferChunkOverflowError
 
+  # How long shutdown waits for the consumer thread to emit the records that it has
+  SHUTDOWN_WAIT_SECONDS = 10
+
   def initialize
     super
 
     @time_parser = nil
     @retry_count = 1
+    # The consumer thread pushes to this queue when shutdown does not have to wait for it any more
+    @thread_released = Queue.new
+    # The consumer thread retries a full buffer once more after shutdown has returned
+    @retrying_after_shutdown = false
+    @shutdown_returned = Queue.new
   end
 
   def _config_to_array(config)
@@ -191,7 +199,7 @@ class Fluent::Plugin::RdKafkaGroupInput < Fluent::Plugin::Input
 
     @consumer = setup_consumer
 
-    thread_create(:in_rdkafka_group, &method(:run))
+    @thread = thread_create(:in_rdkafka_group, &method(:run))
   end
 
   def shutdown
@@ -200,7 +208,26 @@ class Fluent::Plugin::RdKafkaGroupInput < Fluent::Plugin::Input
     # If the problem happens, we will add a guard for consumer.
     consumer = @consumer
     @consumer = nil
-    consumer.close
+    # Let the thread emit the records that it has, so that the outputs flush them when they stop.
+    # Their offsets are committed anyway, at the latest when the consumer is closed.
+    # The outputs flush only after this method has returned. So it does not wait for a batch
+    # that needs that flush to get room in the buffer: that batch is retried while they flush.
+    if @thread && !@thread_released.pop(timeout: SHUTDOWN_WAIT_SECONDS)
+      log.warn "The consumer thread did not stop in #{SHUTDOWN_WAIT_SECONDS} seconds. Records that it has not emitted yet may be lost"
+    end
+    # reconnect_consumer may have closed the consumer already
+    consumer.close if consumer
+
+    super
+  ensure
+    @shutdown_returned << true
+  end
+
+  def after_shutdown
+    # The retry of a full buffer needs the router, which super clears.
+    if @retrying_after_shutdown && !@thread.join(SHUTDOWN_WAIT_SECONDS)
+      log.warn "The consumer thread did not stop in #{SHUTDOWN_WAIT_SECONDS} seconds after the outputs flushed. Records that it has not emitted yet may be lost"
+    end
 
     super
   end
@@ -227,9 +254,13 @@ class Fluent::Plugin::RdKafkaGroupInput < Fluent::Plugin::Input
     if consumer
       consumer.close
     end
+    # Fluentd is stopping. shutdown waits for this thread, and nothing would use another consumer.
+    return unless thread_current_running?
     log.warn "Could not connect to broker. retry_time:#{@retry_count}. Next retry will be in #{@retry_wait_seconds} seconds"
     @retry_count = @retry_count + 1
     sleep @retry_wait_seconds
+    # stop of Fluentd wakes this sleep up
+    return unless thread_current_running?
     @consumer = setup_consumer
     log.warn "Re-starting consumer #{Time.now.to_s}"
     @retry_count = 0
@@ -357,6 +388,8 @@ class Fluent::Plugin::RdKafkaGroupInput < Fluent::Plugin::Input
   rescue => e
     log.error "unexpected error during consumer object access", :error => e.to_s
     log.error_backtrace
+  ensure
+    @thread_released << true
   end
 
   def add_message_fields(record, msg)
@@ -385,7 +418,19 @@ class Fluent::Plugin::RdKafkaGroupInput < Fluent::Plugin::Input
     rescue BufferChunkOverflowError => e
       log.warn "Skipped records larger than the buffer chunk limit size", :tag => tag, :error => e.to_s
     rescue BufferError
-      raise ForShutdown if @consumer.nil?
+      if @consumer.nil? || stopped?
+        # Fluentd is stopping. The outputs flush once the inputs have shut down, and that may make room.
+        # So let shutdown return, and retry once while they flush. after_shutdown waits for that retry.
+        raise ForShutdown if @thread.nil? || @retrying_after_shutdown
+        @retrying_after_shutdown = true
+        shutdown_started = @consumer.nil?
+        @thread_released << true
+        # Without this sleep, a small batch is retried before the outputs have flushed anything
+        sleep 1 unless shutdown_started
+        @shutdown_returned.pop(timeout: SHUTDOWN_WAIT_SECONDS)
+        events = rebuild_events(events)
+        retry
+      end
 
       if @retry_emit_limit
         raise RuntimeError, "Exceeds retry_emit_limit" unless retries < @retry_emit_limit
